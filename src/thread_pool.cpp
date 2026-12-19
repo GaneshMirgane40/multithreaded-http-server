@@ -1,22 +1,33 @@
 #include "thread_pool.h"
 
-#include <iostream>
+#include "logger.h"
+
+#include <exception>
+#include <stdexcept>
+#include <string>
 
 ThreadPool::ThreadPool(
     size_t numThreads
 )
     : stop(false)
 {
+    if(numThreads == 0)
+    {
+        throw std::invalid_argument(
+            "ThreadPool requires at least 1 worker thread"
+        );
+    }
+
+    workers.reserve(numThreads);
+
     for(size_t i = 0; i < numThreads; i++)
     {
         workers.emplace_back(
             [this, i]()
             {
-                std::cout
-                    << "Worker "
-                    << i
-                    << " started"
-                    << std::endl;
+                Logger::logConsole(
+                    "Worker " + std::to_string(i) + " started"
+                );
 
                 while(true)
                 {
@@ -51,20 +62,31 @@ ThreadPool::ThreadPool(
                         tasks.pop();
                     }
 
-                    std::cout
-                        << "Worker "
-                        << i
-                        << " processing task"
-                        << std::endl;
-
-                    task();
+                    try
+                    {
+                        task();
+                    }
+                    catch(const std::exception& e)
+                    {
+                        Logger::logError(
+                            "Worker " + std::to_string(i)
+                            + " caught exception: " + e.what()
+                        );
+                    }
+                    catch(...)
+                    {
+                        Logger::logError(
+                            "Worker " + std::to_string(i)
+                            + " caught unknown exception"
+                        );
+                    }
                 }
             }
         );
     }
 }
 
-void ThreadPool::enqueue(
+bool ThreadPool::enqueue(
     std::function<void()> task
 )
 {
@@ -72,15 +94,21 @@ void ThreadPool::enqueue(
         std::lock_guard<std::mutex>
             lock(queueMutex);
 
+        if(stop)
+        {
+            return false;
+        }
+
         tasks.push(
             std::move(task)
         );
     }
 
     condition.notify_one();
+    return true;
 }
 
-ThreadPool::~ThreadPool()
+void ThreadPool::shutdown()
 {
     {
         std::lock_guard<std::mutex>
@@ -98,4 +126,9 @@ ThreadPool::~ThreadPool()
             worker.join();
         }
     }
+}
+
+ThreadPool::~ThreadPool()
+{
+    shutdown();
 }

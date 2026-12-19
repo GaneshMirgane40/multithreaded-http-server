@@ -31,7 +31,7 @@ void ServerStats::incrementNotFound()
     notFoundRequests++;
 }
 
-int ServerStats::getTotal()
+int ServerStats::getTotal() const
 {
     std::lock_guard<std::mutex>
         lock(statsMutex);
@@ -39,7 +39,7 @@ int ServerStats::getTotal()
     return totalRequests;
 }
 
-int ServerStats::getSuccess()
+int ServerStats::getSuccess() const
 {
     std::lock_guard<std::mutex>
         lock(statsMutex);
@@ -47,10 +47,22 @@ int ServerStats::getSuccess()
     return successfulRequests;
 }
 
-int ServerStats::getNotFound()
+int ServerStats::getNotFound() const
 {
     std::lock_guard<std::mutex>
         lock(statsMutex);
 
     return notFoundRequests;
+}
+
+ServerStats::Snapshot ServerStats::getSnapshot() const
+{
+    std::lock_guard<std::mutex>
+        lock(statsMutex);
+
+    return Snapshot{
+        totalRequests,
+        successfulRequests,
+        notFoundRequests
+    };
 }

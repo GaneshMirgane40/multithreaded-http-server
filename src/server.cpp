@@ -1,350 +1,569 @@
 #include "server.h"
 
-#include <iostream>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <unistd.h>
+#include "config.h"
+#include "http_request.h"
+#include "mime_types.h"
+
 #include <cerrno>
 #include <cstring>
-#include "http_request.h"
-#include "router.h"
-#include "file_handler.h"
-#include "logger.h"
-#include "mime_types.h"
+#include <netinet/in.h>
+#include <stdexcept>
+#include <string>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <utility>
+
+namespace
+{
+class ClientSocketGuard
+{
+private:
+    int fd;
+
+public:
+    explicit ClientSocketGuard(int fd)
+        : fd(fd)
+    {
+    }
+
+    ~ClientSocketGuard()
+    {
+        if(fd >= 0)
+        {
+            ::close(fd);
+        }
+    }
+
+    ClientSocketGuard(const ClientSocketGuard&) = delete;
+    ClientSocketGuard& operator=(const ClientSocketGuard&) = delete;
+
+    int get() const
+    {
+        return fd;
+    }
+
+    int release()
+    {
+        int current = fd;
+        fd = -1;
+        return current;
+    }
+};
+}
 
 BasicServer::BasicServer(
     int port,
-    int numThreads
+    int numThreads,
+    std::string publicDir,
+    std::string logFilePath
 )
     : server_socket(-1),
       port(port),
-      threadPool(numThreads),
-      running(true)
+      numThreads(numThreads),
+      running(false),
+      stats(),
+      router(std::move(publicDir)),
+      fileHandler(),
+      logger(std::move(logFilePath), port),
+      threadPool(
+          Config::isValidThreads(numThreads)
+              ? static_cast<size_t>(numThreads)
+              : throw std::invalid_argument("Worker thread count must be positive")
+      )
 {
+    if(!Config::isValidPort(port))
+    {
+        throw std::invalid_argument(
+            "Port must be between "
+            + std::to_string(Config::MIN_PORT)
+            + " and "
+            + std::to_string(Config::MAX_PORT)
+        );
+    }
 }
 
-
-bool BasicServer::start()
+BasicServer::~BasicServer()
 {
-    server_socket = socket(
-        AF_INET,
-        SOCK_STREAM,
-        0
-    );
+    stop();
+    threadPool.shutdown();
+    closeServerSocket();
+}
 
-    if(server_socket < 0)
+void BasicServer::closeServerSocket()
+{
+    int fd = server_socket.exchange(-1, std::memory_order_acq_rel);
+    if(fd >= 0)
     {
-        std::cerr << "Socket creation failed\n";
-        return false;
+        ::close(fd);
     }
+}
 
-    std::cout << "Socket created successfully\n";
+bool BasicServer::sendAll(
+    int client_socket,
+    const std::string& data
+)
+{
+    const char* ptr = data.data();
+    size_t remaining = data.size();
 
-    sockaddr_in server_addr{};
-
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_addr.s_addr = INADDR_ANY;
-    server_addr.sin_port = htons(port);
-
-    if(bind(
-            server_socket,
-            (sockaddr*)&server_addr,
-            sizeof(server_addr)
-        ) < 0)
+    while(remaining > 0)
     {
-        std::cerr
-            << "Bind failed: "
-            << strerror(errno)
-            << "\n";
+        ssize_t sent = ::send(
+            client_socket,
+            ptr,
+            remaining,
+            MSG_NOSIGNAL
+        );
 
-        return false;
+        if(sent < 0)
+        {
+            if(errno == EINTR)
+            {
+                continue;
+            }
+            return false;
+        }
+
+        if(sent == 0)
+        {
+            return false;
+        }
+
+        ptr += sent;
+        remaining -= static_cast<size_t>(sent);
     }
-
-    std::cout
-        << "Socket bound to port "
-        << port
-        << "\n";
-
-    if(listen(server_socket, 5) < 0)
-    {
-        std::cerr
-            << "Listen failed: "
-            << strerror(errno)
-            << "\n";
-
-        return false;
-    }
-
-    std::cout
-        << "Listening on port "
-        << port
-        << "\n";
 
     return true;
 }
+
+std::string BasicServer::buildResponse(
+    const std::string& statusLine,
+    const std::string& contentType,
+    const std::string& body,
+    const std::string& extraHeaders,
+    bool includeBody
+)
+{
+    std::string response =
+        statusLine
+        + "Content-Type: " + contentType + "\r\n"
+        + "Content-Length: " + std::to_string(body.size()) + "\r\n"
+        + extraHeaders
+        + "Connection: close\r\n"
+        + "\r\n";
+
+    if(includeBody)
+    {
+        response += body;
+    }
+
+    return response;
+}
+
+bool BasicServer::start()
+{
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+
+    if(fd < 0)
+    {
+        Logger::logError(
+            std::string("Socket creation failed: ") + std::strerror(errno)
+        );
+        return false;
+    }
+
+    server_socket.store(fd, std::memory_order_release);
+
+    int opt = 1;
+    if(::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0)
+    {
+        Logger::logError(
+            std::string("setsockopt(SO_REUSEADDR) failed: ") + std::strerror(errno)
+        );
+        closeServerSocket();
+        return false;
+    }
+
+    Logger::logConsole("Socket created successfully");
+
+    sockaddr_in server_addr{};
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_addr.s_addr = INADDR_ANY;
+    server_addr.sin_port = htons(static_cast<uint16_t>(port));
+
+    if(::bind(fd, reinterpret_cast<sockaddr*>(&server_addr), sizeof(server_addr)) < 0)
+    {
+        Logger::logError(
+            std::string("Bind failed on port ")
+            + std::to_string(port)
+            + ": "
+            + std::strerror(errno)
+        );
+        closeServerSocket();
+        return false;
+    }
+
+    Logger::logConsole(
+        "Socket bound to port " + std::to_string(port)
+    );
+
+    if(::listen(fd, 128) < 0)
+    {
+        Logger::logError(
+            std::string("Listen failed on port ")
+            + std::to_string(port)
+            + ": "
+            + std::strerror(errno)
+        );
+        closeServerSocket();
+        return false;
+    }
+
+    running.store(true, std::memory_order_release);
+
+    Logger::logConsole(
+        "Listening on port "
+        + std::to_string(port)
+        + " with "
+        + std::to_string(numThreads)
+        + " worker threads"
+    );
+
+    return true;
+}
+
 void BasicServer::stop()
 {
-    running = false;
+    running.store(false, std::memory_order_relaxed);
 
-    close(server_socket);
+    int fd = server_socket.load(std::memory_order_relaxed);
+    if(fd >= 0)
+    {
+        ::shutdown(fd, SHUT_RDWR);
+    }
 }
 
 void BasicServer::run()
 {
-    std::cout << "Waiting for clients...\n";
+    Logger::logConsole(
+        "Waiting for clients on port " + std::to_string(port) + "..."
+    );
 
-    while(running)
+    while(running.load(std::memory_order_acquire))
     {
+        int listenFd = server_socket.load(std::memory_order_acquire);
+        if(listenFd < 0)
+        {
+            break;
+        }
+
         sockaddr_in client_addr{};
-        socklen_t client_len =
-            sizeof(client_addr);
+        socklen_t client_len = sizeof(client_addr);
 
-        int client_socket =
-            accept(
-                server_socket,
-                (sockaddr*)&client_addr,
-                &client_len
-            );
-
-        if(client_socket < 0)
-{
-    if(!running)
-    {
-        break;
-    }
-
-    std::cerr
-        << "Accept failed\n";
-
-    continue;
-}
-        std::cout
-            << "New client connected!\n";
-
-        threadPool.enqueue(
-            [this, client_socket]()
-            {
-                handleClient(
-                    client_socket
-                );
-            }
+        int rawClientFd = ::accept(
+            listenFd,
+            reinterpret_cast<sockaddr*>(&client_addr),
+            &client_len
         );
+
+        if(rawClientFd < 0)
+        {
+            if(!running.load(std::memory_order_acquire))
+            {
+                break;
+            }
+
+            if(errno == EINTR)
+            {
+                continue;
+            }
+
+            Logger::logError(
+                std::string("Accept failed: ") + std::strerror(errno)
+            );
+            continue;
+        }
+
+        ClientSocketGuard clientGuard(rawClientFd);
+
+        // Apply a receive timeout so stalled clients cannot tie up workers indefinitely
+        timeval recvTimeout{};
+        recvTimeout.tv_sec = 5;
+        recvTimeout.tv_usec = 0;
+        ::setsockopt(
+            clientGuard.get(),
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            &recvTimeout,
+            sizeof(recvTimeout)
+        );
+
+        int fdForWorker = clientGuard.release();
+
+        bool enqueued = false;
+        try
+        {
+            enqueued = threadPool.enqueue(
+                [this, fdForWorker]()
+                {
+                    handleClient(fdForWorker);
+                }
+            );
+        }
+        catch(...)
+        {
+            ::close(fdForWorker);
+            throw;
+        }
+
+        if(!enqueued)
+        {
+            ::close(fdForWorker);
+            break;
+        }
     }
+
+    closeServerSocket();
+    threadPool.shutdown();
+    Logger::logConsole(
+        "Server on port " + std::to_string(port) + " stopped cleanly."
+    );
 }
 
 void BasicServer::handleClient(
     int client_socket
 )
 {
+    ClientSocketGuard clientGuard(client_socket);
 
-    char buffer[4096] = {0};
+    char buffer[4096];
+    ssize_t bytes_received = -1;
 
-    ssize_t bytes_received =
-        recv(
-            client_socket,
+    while(true)
+    {
+        bytes_received = ::recv(
+            clientGuard.get(),
             buffer,
             sizeof(buffer) - 1,
             0
         );
 
-    std::string rawRequest(buffer);
+        if(bytes_received < 0 && errno == EINTR)
+        {
+            continue;
+        }
+
+        break;
+    }
+
+    if(bytes_received <= 0)
+    {
+        if(bytes_received < 0)
+        {
+            Logger::logError(
+                std::string("recv failed: ") + std::strerror(errno)
+            );
+        }
+        return;
+    }
+
+    buffer[bytes_received] = '\0';
+    std::string rawRequest(buffer, static_cast<size_t>(bytes_received));
 
     HttpRequest request;
     stats.incrementTotal();
 
-    if(bytes_received < 0)
+    if(!request.parse(rawRequest))
     {
-        std::cerr
-            << "recv failed\n";
-
-        close(client_socket);
+        std::string body = "400 Bad Request\n";
+        std::string response = buildResponse(
+            "HTTP/1.1 400 Bad Request\r\n",
+            "text/plain",
+            body
+        );
+        sendAll(clientGuard.get(), response);
         return;
     }
 
-    std::cout
-        << "\n===== REQUEST =====\n"
-        << buffer
-        << "\n===================\n";
-
-    if(request.parse(rawRequest))
+    // Fast path for health checks: avoid disk I/O (both static files and log writes)
+    if(router.isHealthCheck(request.path))
     {
-        Logger logger;
+        if(request.method != "GET" && request.method != "HEAD")
+        {
+            std::string body = "405 Method Not Allowed\n";
+            std::string response = buildResponse(
+                "HTTP/1.1 405 Method Not Allowed\r\n",
+                "text/plain",
+                body,
+                "Allow: GET, HEAD\r\n"
+            );
+            sendAll(clientGuard.get(), response);
+            return;
+        }
 
-        logger.logRequest(
-            request.method,
-            request.path
+        bool healthy = running.load(std::memory_order_acquire);
+        std::string body = generateHealthJson(healthy);
+        std::string statusLine = healthy
+            ? "HTTP/1.1 200 OK\r\n"
+            : "HTTP/1.1 503 Service Unavailable\r\n";
+
+        if(healthy)
+        {
+            stats.incrementSuccess();
+        }
+
+        std::string response = buildResponse(
+            statusLine,
+            "application/json",
+            body,
+            "",
+            request.method == "GET"
         );
-
-        std::cout
-            << "\n===== PARSED REQUEST =====\n";
-
-        std::cout
-            << "Method: "
-            << request.method
-            << "\n";
-
-        std::cout
-            << "Path: "
-            << request.path
-            << "\n";
-
-        std::cout
-            << "Version: "
-            << request.version
-            << "\n";
-
-        std::cout
-            << "==========================\n";
+        sendAll(clientGuard.get(), response);
+        return;
     }
-Router router;
-FileHandler fileHandler;
 
-std::string body;
-bool is404 = false;
+    logger.logRequest(request.method, request.path);
 
-if(request.path == "/stats")
-{
-    body =
-        generateStatsPage();
+    Logger::logConsole(
+        "[" + std::to_string(port) + "] "
+        + request.method + " "
+        + request.path + " "
+        + request.version
+    );
 
-    stats.incrementSuccess();
-}
-else if(
-    request.path
-    == "/api/stats"
-)
-{
-    body =
-        generateStatsJson();
+    std::string statusLine = "HTTP/1.1 200 OK\r\n";
+    std::string contentType = "text/html";
+    std::string body;
 
-    stats.incrementSuccess();
-}
-else
-{
-    std::string filepath =
-        router.route(request.path);
-
-    is404 =
-        (filepath == "../public/404.html");
-
-    if(is404)
+    if(request.path == "/stats")
     {
-        stats.incrementNotFound();
+        body = generateStatsPage();
+        stats.incrementSuccess();
+    }
+    else if(request.path == "/api/stats")
+    {
+        body = generateStatsJson();
+        contentType = "application/json";
+        stats.incrementSuccess();
     }
     else
     {
-        stats.incrementSuccess();
+        std::string filepath = router.route(request.path);
+        bool is404 = router.isNotFoundPath(filepath);
+        bool loaded = fileHandler.readFile(filepath, body);
+
+        if(!loaded)
+        {
+            if(!is404)
+            {
+                is404 = true;
+                filepath = router.getNotFoundPath();
+                loaded = fileHandler.readFile(filepath, body);
+            }
+
+            if(!loaded)
+            {
+                body = "404 Not Found\n";
+                contentType = "text/plain";
+                statusLine = "HTTP/1.1 404 Not Found\r\n";
+                stats.incrementNotFound();
+            }
+            else
+            {
+                contentType = MimeTypes::getMimeType(filepath);
+                statusLine = "HTTP/1.1 404 Not Found\r\n";
+                stats.incrementNotFound();
+            }
+        }
+        else
+        {
+            contentType = MimeTypes::getMimeType(filepath);
+
+            if(is404)
+            {
+                statusLine = "HTTP/1.1 404 Not Found\r\n";
+                stats.incrementNotFound();
+            }
+            else
+            {
+                stats.incrementSuccess();
+            }
+        }
     }
 
-    body =
-        fileHandler.readFile(filepath);
-
-    std::cout
-        << "File path: "
-        << filepath
-        << "\n";
-
-    std::cout
-        << "Body size: "
-        << body.size()
-        << "\n";
-}
-
-    std::string statusLine =
-        is404
-        ? "HTTP/1.1 404 Not Found\r\n"
-        : "HTTP/1.1 200 OK\r\n";
-        std::string contentType =
-    "text/html";
-
-if(
-    request.path
-    == "/api/stats"
-)
-{
-    contentType =
-        "application/json";
-}
-else if(
-    request.path
-    != "/stats"
-)
-{
-    std::string filepath =
-        router.route(
-            request.path
-        );
-
-    contentType =
-        MimeTypes::getMimeType(
-            filepath
-        );
-}
-
-    std::string response =
-        statusLine +
-        "Content-Type: "
-+ contentType +
-"\r\n"
-        "Content-Length: " +
-        std::to_string(body.length()) +
-        "\r\n"
-        "Connection: close\r\n"
-        "\r\n" +
-        body;
-
-    send(
-        client_socket,
-        response.c_str(),
-        response.length(),
-        0
+    std::string response = buildResponse(
+        statusLine,
+        contentType,
+        body
     );
 
-    close(client_socket);
+    sendAll(clientGuard.get(), response);
 }
-std::string BasicServer::generateStatsPage()
+
+int BasicServer::getPort() const
 {
+    return port;
+}
+
+int BasicServer::getThreadCount() const
+{
+    return numThreads;
+}
+
+std::string BasicServer::generateStatsPage() const
+{
+    ServerStats::Snapshot snapshot = stats.getSnapshot();
+
     return
         "<html>"
         "<head><title>Server Stats</title></head>"
         "<body>"
         "<h1>Server Statistics</h1>"
+        "<p>Port: "
+        + std::to_string(port)
+        + "</p>"
         "<p>Total Requests: "
-        + std::to_string(
-            stats.getTotal()
-        )
+        + std::to_string(snapshot.total)
         + "</p>"
         "<p>Successful Requests: "
-        + std::to_string(
-            stats.getSuccess()
-        )
+        + std::to_string(snapshot.success)
         + "</p>"
         "<p>404 Requests: "
-        + std::to_string(
-            stats.getNotFound()
-        )
+        + std::to_string(snapshot.notFound)
         + "</p>"
         "</body>"
         "</html>";
 }
-std::string BasicServer::generateStatsJson()
+
+std::string BasicServer::generateStatsJson() const
 {
+    ServerStats::Snapshot snapshot = stats.getSnapshot();
+
     return
         "{\n"
+        "    \"port\": "
+        + std::to_string(port)
+        + ",\n"
         "    \"totalRequests\": "
-        + std::to_string(
-            stats.getTotal()
-        )
+        + std::to_string(snapshot.total)
         + ",\n"
         "    \"successfulRequests\": "
-        + std::to_string(
-            stats.getSuccess()
-        )
+        + std::to_string(snapshot.success)
         + ",\n"
         "    \"notFoundRequests\": "
-        + std::to_string(
-            stats.getNotFound()
-        )
+        + std::to_string(snapshot.notFound)
         + "\n"
         "}";
+}
+
+std::string BasicServer::generateHealthJson(bool healthy) const
+{
+    return
+        std::string("{\"status\":\"")
+        + (healthy ? "ok" : "shutting_down")
+        + "\",\"port\":"
+        + std::to_string(port)
+        + "}";
 }

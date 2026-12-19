@@ -1,6 +1,7 @@
 #ifndef THREAD_POOL_H
 #define THREAD_POOL_H
 
+#include <cstddef>
 #include <vector>
 #include <thread>
 #include <queue>
@@ -22,13 +23,20 @@ private:
     bool stop;
 
 public:
-    ThreadPool(size_t numThreads);
+    explicit ThreadPool(size_t numThreads);
 
     ~ThreadPool();
 
-    void enqueue(
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+    ThreadPool(ThreadPool&&) = delete;
+    ThreadPool& operator=(ThreadPool&&) = delete;
+
+    bool enqueue(
         std::function<void()> task
     );
+
+    void shutdown();
 };
 
 #endif

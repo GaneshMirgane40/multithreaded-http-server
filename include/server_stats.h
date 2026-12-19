@@ -5,12 +5,20 @@
 
 class ServerStats
 {
+public:
+    struct Snapshot
+    {
+        int total;
+        int success;
+        int notFound;
+    };
+
 private:
     int totalRequests;
     int successfulRequests;
     int notFoundRequests;
 
-    std::mutex statsMutex;
+    mutable std::mutex statsMutex;
 
 public:
     ServerStats();
@@ -21,11 +29,13 @@ public:
 
     void incrementNotFound();
 
-    int getTotal();
+    int getTotal() const;
 
-    int getSuccess();
+    int getSuccess() const;
 
-    int getNotFound();
+    int getNotFound() const;
+
+    Snapshot getSnapshot() const;
 };
 
 #endif

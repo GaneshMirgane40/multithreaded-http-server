@@ -37,5 +37,16 @@ std::string MimeTypes::getMimeType(
         return "application/javascript";
     }
 
+    if(
+        filepath.size() >= 5
+        &&
+        filepath.substr(
+            filepath.size() - 5
+        ) == ".json"
+    )
+    {
+        return "application/json";
+    }
+
     return "text/plain";
 }

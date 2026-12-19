@@ -3,20 +3,37 @@
 #include <fstream>
 #include <sstream>
 
-std::string FileHandler::readFile(
-    const std::string& filepath
-)
+bool FileHandler::readFile(
+    const std::string& filepath,
+    std::string& outContent
+) const
 {
-    std::ifstream file(filepath);
+    std::ifstream file(filepath, std::ios::binary);
 
     if(!file.is_open())
     {
-        return "";
+        outContent.clear();
+        return false;
     }
 
-    std::stringstream buffer;
-
+    std::ostringstream buffer;
     buffer << file.rdbuf();
 
-    return buffer.str();
+    if(file.bad())
+    {
+        outContent.clear();
+        return false;
+    }
+
+    outContent = buffer.str();
+    return true;
+}
+
+std::string FileHandler::readFile(
+    const std::string& filepath
+) const
+{
+    std::string content;
+    readFile(filepath, content);
+    return content;
 }
