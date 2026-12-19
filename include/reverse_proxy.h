@@ -2,6 +2,7 @@
 #define REVERSE_PROXY_H
 
 #include "backend_node.h"
+#include "health_monitor.h"
 #include "socket_fd.h"
 #include "thread_pool.h"
 
@@ -33,13 +34,15 @@ private:
     int listenPort;
     size_t workerThreadCount;
 
-    // Declare backend pool and round-robin state BEFORE threadPool so worker
-    // threads are always joined before these members are destroyed.
+    // Declare backend pool and round-robin state BEFORE threadPool and
+    // healthMonitor so both background components are stopped and joined
+    // before these members are destroyed.
     std::vector<std::shared_ptr<BackendNode>> backends;
     mutable std::mutex selectionMutex;
     mutable size_t nextBackendIndex;
 
     ThreadPool threadPool;
+    HealthMonitor healthMonitor;
 
     void closeListenSocket();
 
@@ -74,11 +77,18 @@ private:
     );
 
 public:
-    // Multi-backend constructor for round-robin load balancing.
+    // Multi-backend constructors for round-robin load balancing.
     ReverseProxy(
         int listenPort,
         std::vector<std::shared_ptr<BackendNode>> backends,
         size_t workerThreads = DEFAULT_WORKER_THREADS
+    );
+
+    ReverseProxy(
+        int listenPort,
+        std::vector<std::shared_ptr<BackendNode>> backends,
+        size_t workerThreads,
+        HealthMonitor::Options healthOptions
     );
 
     // Convenience single-backend constructor (preserves Phase 1 compatibility).
@@ -114,6 +124,7 @@ public:
         const std::string& clientLabel
     ) const;
 
+    std::string generateBackendsJson() const;
     std::string generateBackendStatsSummary() const;
     void printBackendStats() const;
 

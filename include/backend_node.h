@@ -5,22 +5,55 @@
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <utility>
 
-// Represents a single upstream backend HTTP server.
-// Designed with atomic health state and counters so background health
-// monitoring can be integrated in Phase 3 without changing this layout.
+enum class HealthStatus
+{
+    HEALTHY,
+    UNHEALTHY
+};
+
+// Represents a single upstream backend HTTP server with thread-safe health
+// tracking and request counters shared between ReverseProxy and HealthMonitor.
 struct BackendNode
 {
+    struct HealthSnapshot
+    {
+        HealthStatus status;
+        int consecutiveFailures;
+        int consecutiveSuccesses;
+        bool lastCheckSucceeded;
+        bool hasLastSuccess;
+        std::chrono::system_clock::time_point lastSuccessTime;
+    };
+
+    struct HealthTransition
+    {
+        bool changed;
+        HealthStatus previousStatus;
+        HealthStatus currentStatus;
+        int consecutiveFailures;
+        int consecutiveSuccesses;
+    };
+
     const size_t id;
     const std::string host;
     const int port;
 
-    // Reserved for Phase 3 health monitoring (defaults to healthy in Phase 2).
-    std::atomic<bool> healthy;
+    // Protects correlated health-state fields below.
+    // Never held during network I/O.
+    mutable std::mutex healthMutex;
+    HealthStatus status;
+    int consecutiveFailures;
+    int consecutiveSuccesses;
+    bool lastCheckSucceeded;
+    bool hasLastSuccess;
+    std::chrono::system_clock::time_point lastSuccessTime;
 
     // Thread-safe per-backend observability counters.
     std::atomic<uint64_t> totalRequests;
@@ -30,7 +63,12 @@ struct BackendNode
         : id(id),
           host(std::move(host)),
           port(port),
-          healthy(true),
+          status(HealthStatus::HEALTHY),
+          consecutiveFailures(0),
+          consecutiveSuccesses(0),
+          lastCheckSucceeded(false),
+          hasLastSuccess(false),
+          lastSuccessTime(),
           totalRequests(0),
           failedRequests(0)
     {
@@ -44,14 +82,101 @@ struct BackendNode
         return host + ":" + std::to_string(port);
     }
 
-    bool isHealthy() const
+    std::string nodeName() const
     {
-        return healthy.load(std::memory_order_acquire);
+        return "backend-" + std::to_string(port);
     }
 
-    void setHealthy(bool status)
+    static const char* statusToString(HealthStatus value)
     {
-        healthy.store(status, std::memory_order_release);
+        return (value == HealthStatus::HEALTHY) ? "HEALTHY" : "UNHEALTHY";
+    }
+
+    bool isHealthy() const
+    {
+        std::lock_guard<std::mutex> lock(healthMutex);
+        return status == HealthStatus::HEALTHY;
+    }
+
+    void setHealthy(bool value)
+    {
+        std::lock_guard<std::mutex> lock(healthMutex);
+        status = value ? HealthStatus::HEALTHY : HealthStatus::UNHEALTHY;
+    }
+
+    HealthTransition recordHealthCheckSuccess(int recoveryThreshold)
+    {
+        if(recoveryThreshold < 1)
+        {
+            recoveryThreshold = 1;
+        }
+
+        std::lock_guard<std::mutex> lock(healthMutex);
+        HealthStatus previous = status;
+
+        ++consecutiveSuccesses;
+        consecutiveFailures = 0;
+        lastCheckSucceeded = true;
+        hasLastSuccess = true;
+        lastSuccessTime = std::chrono::system_clock::now();
+
+        bool changed = false;
+        if(status == HealthStatus::UNHEALTHY && consecutiveSuccesses >= recoveryThreshold)
+        {
+            status = HealthStatus::HEALTHY;
+            changed = true;
+        }
+
+        return HealthTransition{
+            changed,
+            previous,
+            status,
+            consecutiveFailures,
+            consecutiveSuccesses
+        };
+    }
+
+    HealthTransition recordHealthCheckFailure(int failureThreshold)
+    {
+        if(failureThreshold < 1)
+        {
+            failureThreshold = 1;
+        }
+
+        std::lock_guard<std::mutex> lock(healthMutex);
+        HealthStatus previous = status;
+
+        ++consecutiveFailures;
+        consecutiveSuccesses = 0;
+        lastCheckSucceeded = false;
+
+        bool changed = false;
+        if(status == HealthStatus::HEALTHY && consecutiveFailures >= failureThreshold)
+        {
+            status = HealthStatus::UNHEALTHY;
+            changed = true;
+        }
+
+        return HealthTransition{
+            changed,
+            previous,
+            status,
+            consecutiveFailures,
+            consecutiveSuccesses
+        };
+    }
+
+    HealthSnapshot getHealthSnapshot() const
+    {
+        std::lock_guard<std::mutex> lock(healthMutex);
+        return HealthSnapshot{
+            status,
+            consecutiveFailures,
+            consecutiveSuccesses,
+            lastCheckSucceeded,
+            hasLastSuccess,
+            lastSuccessTime
+        };
     }
 
     uint64_t recordRequest()

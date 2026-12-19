@@ -234,13 +234,24 @@ ReverseProxy::ReverseProxy(
     std::vector<std::shared_ptr<BackendNode>> backendNodes,
     size_t workerThreads
 )
+    : ReverseProxy(listenPort, std::move(backendNodes), workerThreads, HealthMonitor::Options{})
+{
+}
+
+ReverseProxy::ReverseProxy(
+    int listenPort,
+    std::vector<std::shared_ptr<BackendNode>> backendNodes,
+    size_t workerThreads,
+    HealthMonitor::Options healthOptions
+)
     : listenSocket(-1),
       running(false),
       listenPort(listenPort),
       workerThreadCount(workerThreads),
       backends(std::move(backendNodes)),
       nextBackendIndex(0),
-      threadPool(workerThreads)
+      threadPool(workerThreads),
+      healthMonitor(backends, healthOptions)
 {
     if(!Config::isValidPort(this->listenPort))
     {
@@ -286,6 +297,7 @@ ReverseProxy::ReverseProxy(
 ReverseProxy::~ReverseProxy()
 {
     stop();
+    healthMonitor.stop();
     threadPool.shutdown();
     closeListenSocket();
 }
@@ -299,14 +311,23 @@ std::shared_ptr<BackendNode> ReverseProxy::selectNextBackend() const
 {
     std::lock_guard<std::mutex> lock(selectionMutex);
 
-    if(backends.empty())
+    const size_t count = backends.size();
+    if(count == 0)
     {
         return nullptr;
     }
 
-    size_t index = nextBackendIndex;
-    nextBackendIndex = (nextBackendIndex + 1) % backends.size();
-    return backends[index];
+    for(size_t offset = 0; offset < count; ++offset)
+    {
+        size_t index = (nextBackendIndex + offset) % count;
+        if(backends[index]->isHealthy())
+        {
+            nextBackendIndex = (index + 1) % count;
+            return backends[index];
+        }
+    }
+
+    return nullptr;
 }
 
 void ReverseProxy::closeListenSocket()
@@ -384,6 +405,8 @@ bool ReverseProxy::start()
         + " with " + std::to_string(workerThreadCount) + " worker threads"
         + " -> backends [" + backendList.str() + "]"
     );
+
+    healthMonitor.start();
 
     return true;
 }
@@ -466,6 +489,7 @@ void ReverseProxy::run()
     }
 
     closeListenSocket();
+    healthMonitor.stop();
     threadPool.shutdown();
     printBackendStats();
     Logger::logConsole(
@@ -850,15 +874,53 @@ void ReverseProxy::handleClient(
         return;
     }
 
+    // Proxy-local backend health observability endpoint (never forwarded upstream).
+    if(path == "/backends")
+    {
+        if(method != "GET" && method != "HEAD")
+        {
+            const std::string body = "405 Method Not Allowed\n";
+            std::string response =
+                "HTTP/1.1 405 Method Not Allowed\r\n"
+                "Content-Type: text/plain\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                "Allow: GET, HEAD\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                + body;
+            SocketUtils::sendAll(clientFd.get(), response.data(), response.size());
+            clientFd.shutdownBoth();
+            return;
+        }
+
+        std::string body = generateBackendsJson();
+        std::string response =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "Connection: close\r\n"
+            "\r\n";
+        if(method == "GET")
+        {
+            response += body;
+        }
+
+        SocketUtils::sendAll(clientFd.get(), response.data(), response.size());
+        clientFd.shutdownBoth();
+        return;
+    }
+
     std::shared_ptr<BackendNode> backend = selectNextBackend();
     if(!backend)
     {
-        Logger::logError("No backend nodes configured");
+        Logger::logError(
+            "No healthy backend nodes available for " + method + " " + path
+        );
         sendErrorResponse(
             clientFd.get(),
             503,
             "Service Unavailable",
-            "503 Service Unavailable: no backend nodes configured\n"
+            "503 Service Unavailable: no healthy backend nodes available\n"
         );
         clientFd.shutdownBoth();
         return;
@@ -991,6 +1053,39 @@ void ReverseProxy::handleClient(
     );
 
     clientFd.shutdownBoth();
+}
+
+std::string ReverseProxy::generateBackendsJson() const
+{
+    std::ostringstream out;
+    out << "{\n  \"backends\": [\n";
+
+    for(size_t i = 0; i < backends.size(); ++i)
+    {
+        const auto& node = backends[i];
+        auto snap = node->getHealthSnapshot();
+
+        out << "    {\n"
+            << "      \"id\": \"" << node->nodeName() << "\",\n"
+            << "      \"host\": \"" << node->host << "\",\n"
+            << "      \"port\": " << node->port << ",\n"
+            << "      \"status\": \"" << BackendNode::statusToString(snap.status) << "\",\n"
+            << "      \"consecutiveFailures\": " << snap.consecutiveFailures << ",\n"
+            << "      \"consecutiveSuccesses\": " << snap.consecutiveSuccesses << ",\n"
+            << "      \"lastCheckSucceeded\": " << (snap.lastCheckSucceeded ? "true" : "false") << ",\n"
+            << "      \"totalRequests\": " << node->getTotalRequests() << ",\n"
+            << "      \"failedRequests\": " << node->getFailedRequests() << "\n"
+            << "    }";
+
+        if(i + 1 < backends.size())
+        {
+            out << ",";
+        }
+        out << "\n";
+    }
+
+    out << "  ]\n}";
+    return out.str();
 }
 
 std::string ReverseProxy::generateBackendStatsSummary() const
