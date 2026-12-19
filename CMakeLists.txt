@@ -25,6 +25,18 @@ add_executable(
 
 target_link_libraries(http_server PRIVATE Threads::Threads)
 
+add_executable(
+    load_balancer
+    src/load_balancer_main.cpp
+    src/reverse_proxy.cpp
+    src/http_request.cpp
+    src/logger.cpp
+    src/config.cpp
+)
+
+target_link_libraries(load_balancer PRIVATE Threads::Threads)
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(http_server PRIVATE -Wall -Wextra)
+    target_compile_options(load_balancer PRIVATE -Wall -Wextra)
 endif()
