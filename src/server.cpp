@@ -424,6 +424,35 @@ void BasicServer::handleClient(
         return;
     }
 
+    // Fast path for node identification used by load-balancer testing
+    if(router.isNodeInfo(request.path))
+    {
+        if(request.method != "GET" && request.method != "HEAD")
+        {
+            std::string body = "405 Method Not Allowed\n";
+            std::string response = buildResponse(
+                "HTTP/1.1 405 Method Not Allowed\r\n",
+                "text/plain",
+                body,
+                "Allow: GET, HEAD\r\n"
+            );
+            sendAll(clientGuard.get(), response);
+            return;
+        }
+
+        stats.incrementSuccess();
+        std::string body = generateNodeInfoJson();
+        std::string response = buildResponse(
+            "HTTP/1.1 200 OK\r\n",
+            "application/json",
+            body,
+            "",
+            request.method == "GET"
+        );
+        sendAll(clientGuard.get(), response);
+        return;
+    }
+
     logger.logRequest(request.method, request.path);
 
     Logger::logConsole(
@@ -565,5 +594,17 @@ std::string BasicServer::generateHealthJson(bool healthy) const
         + (healthy ? "ok" : "shutting_down")
         + "\",\"port\":"
         + std::to_string(port)
+        + "}";
+}
+
+std::string BasicServer::generateNodeInfoJson() const
+{
+    return
+        "{\"node\":\"backend-"
+        + std::to_string(port)
+        + "\",\"port\":"
+        + std::to_string(port)
+        + ",\"threads\":"
+        + std::to_string(numThreads)
         + "}";
 }

@@ -21,6 +21,8 @@ public:
     bool isNotFoundPath(const std::string& filepath) const;
 
     bool isHealthCheck(const std::string& path) const;
+
+    bool isNodeInfo(const std::string& path) const;
 };
 
 #endif

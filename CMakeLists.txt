@@ -29,6 +29,7 @@ add_executable(
     load_balancer
     src/load_balancer_main.cpp
     src/reverse_proxy.cpp
+    src/thread_pool.cpp
     src/http_request.cpp
     src/logger.cpp
     src/config.cpp

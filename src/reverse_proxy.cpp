@@ -14,6 +14,7 @@
 #include <limits>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/socket.h>
@@ -230,41 +231,82 @@ std::string formatClientAddress(const sockaddr_in& addr)
 
 ReverseProxy::ReverseProxy(
     int listenPort,
-    std::string backendHost,
-    int backendPort
+    std::vector<std::shared_ptr<BackendNode>> backendNodes,
+    size_t workerThreads
 )
     : listenSocket(-1),
       running(false),
       listenPort(listenPort),
-      backendHost(std::move(backendHost)),
-      backendPort(backendPort)
+      workerThreadCount(workerThreads),
+      backends(std::move(backendNodes)),
+      nextBackendIndex(0),
+      threadPool(workerThreads)
 {
     if(!Config::isValidPort(this->listenPort))
     {
         throw std::invalid_argument("Invalid proxy listen port");
     }
 
-    if(!isValidIPv4(this->backendHost))
+    if(this->backends.empty())
     {
-        throw std::invalid_argument("Invalid backend IPv4 address");
+        throw std::invalid_argument("At least one backend node must be configured");
     }
 
-    if(!Config::isValidPort(this->backendPort))
+    for(const auto& node : this->backends)
     {
-        throw std::invalid_argument("Invalid backend port");
+        if(!node)
+        {
+            throw std::invalid_argument("Backend node entry cannot be null");
+        }
+        if(!BackendNode::isValidIPv4(node->host))
+        {
+            throw std::invalid_argument("Invalid backend IPv4 address: " + node->host);
+        }
+        if(!Config::isValidPort(node->port))
+        {
+            throw std::invalid_argument("Invalid backend port: " + std::to_string(node->port));
+        }
     }
+}
+
+ReverseProxy::ReverseProxy(
+    int listenPort,
+    std::string backendHost,
+    int backendPort,
+    size_t workerThreads
+)
+    : ReverseProxy(
+          listenPort,
+          {std::make_shared<BackendNode>(1, std::move(backendHost), backendPort)},
+          workerThreads
+      )
+{
 }
 
 ReverseProxy::~ReverseProxy()
 {
     stop();
+    threadPool.shutdown();
     closeListenSocket();
 }
 
 bool ReverseProxy::isValidIPv4(const std::string& address)
 {
-    in_addr addr{};
-    return ::inet_pton(AF_INET, address.c_str(), &addr) == 1;
+    return BackendNode::isValidIPv4(address);
+}
+
+std::shared_ptr<BackendNode> ReverseProxy::selectNextBackend() const
+{
+    std::lock_guard<std::mutex> lock(selectionMutex);
+
+    if(backends.empty())
+    {
+        return nullptr;
+    }
+
+    size_t index = nextBackendIndex;
+    nextBackendIndex = (nextBackendIndex + 1) % backends.size();
+    return backends[index];
 }
 
 void ReverseProxy::closeListenSocket()
@@ -326,11 +368,21 @@ bool ReverseProxy::start()
     listenSocket.store(fd.release(), std::memory_order_release);
     running.store(true, std::memory_order_release);
 
+    std::ostringstream backendList;
+    for(size_t i = 0; i < backends.size(); ++i)
+    {
+        if(i > 0)
+        {
+            backendList << ", ";
+        }
+        backendList << "#" << backends[i]->id << "=" << backends[i]->address();
+    }
+
     Logger::logConsole(
         "Reverse proxy listening on port "
         + std::to_string(listenPort)
-        + " -> backend "
-        + backendHost + ":" + std::to_string(backendPort)
+        + " with " + std::to_string(workerThreadCount) + " worker threads"
+        + " -> backends [" + backendList.str() + "]"
     );
 
     return true;
@@ -386,20 +438,45 @@ void ReverseProxy::run()
             continue;
         }
 
+        SocketFd clientGuard(rawClientFd);
         std::string clientLabel = formatClientAddress(clientAddr);
+        int fdForWorker = clientGuard.release();
 
-        // Phase 1 processes requests sequentially to keep forwarding simple and
-        // deterministic. handleClient() is isolated for future ThreadPool use.
-        handleClient(rawClientFd, clientLabel);
+        bool enqueued = false;
+        try
+        {
+            enqueued = threadPool.enqueue(
+                [this, fdForWorker, clientLabel]()
+                {
+                    handleClient(fdForWorker, clientLabel);
+                }
+            );
+        }
+        catch(...)
+        {
+            ::close(fdForWorker);
+            throw;
+        }
+
+        if(!enqueued)
+        {
+            ::close(fdForWorker);
+            break;
+        }
     }
 
     closeListenSocket();
+    threadPool.shutdown();
+    printBackendStats();
     Logger::logConsole(
         "Reverse proxy on port " + std::to_string(listenPort) + " stopped cleanly."
     );
 }
 
-SocketFd ReverseProxy::connectToBackend(int& outError) const
+SocketFd ReverseProxy::connectToBackend(
+    const BackendNode& backend,
+    int& outError
+) const
 {
     outError = 0;
 
@@ -425,9 +502,9 @@ SocketFd ReverseProxy::connectToBackend(int& outError) const
 
     sockaddr_in backendAddr{};
     backendAddr.sin_family = AF_INET;
-    backendAddr.sin_port = htons(static_cast<uint16_t>(backendPort));
+    backendAddr.sin_port = htons(static_cast<uint16_t>(backend.port));
 
-    if(::inet_pton(AF_INET, backendHost.c_str(), &backendAddr.sin_addr) != 1)
+    if(::inet_pton(AF_INET, backend.host.c_str(), &backendAddr.sin_addr) != 1)
     {
         outError = EINVAL;
         return SocketFd{};
@@ -773,19 +850,38 @@ void ReverseProxy::handleClient(
         return;
     }
 
-    std::string backendLabel = backendHost + ":" + std::to_string(backendPort);
+    std::shared_ptr<BackendNode> backend = selectNextBackend();
+    if(!backend)
+    {
+        Logger::logError("No backend nodes configured");
+        sendErrorResponse(
+            clientFd.get(),
+            503,
+            "Service Unavailable",
+            "503 Service Unavailable: no backend nodes configured\n"
+        );
+        clientFd.shutdownBoth();
+        return;
+    }
+
+    uint64_t backendReqNumber = backend->recordRequest();
+    std::string backendLabel =
+        "#" + std::to_string(backend->id) + " (" + backend->address() + ")";
+
     Logger::logConsole(
         "Request " + method + " " + path
         + " from " + clientLabel
         + " -> backend " + backendLabel
+        + " [node_req=" + std::to_string(backendReqNumber) + "]"
     );
 
     int connectErr = 0;
-    SocketFd backendFd = connectToBackend(connectErr);
+    SocketFd backendFd = connectToBackend(*backend, connectErr);
     if(!backendFd.valid())
     {
+        backend->recordFailure();
         Logger::logError(
-            "Backend connection failed (" + backendLabel + "): "
+            "Backend connection failed " + backendLabel + ": "
             + std::strerror(connectErr)
         );
         sendErrorResponse(
@@ -802,6 +898,7 @@ void ReverseProxy::handleClient(
 
     if(!SocketUtils::sendAll(backendFd.get(), rawRequest.data(), rawRequest.size()))
     {
+        backend->recordFailure();
         Logger::logError(
             "Failed forwarding request to backend " + backendLabel + ": "
             + std::strerror(errno)
@@ -839,6 +936,7 @@ void ReverseProxy::handleClient(
 
     if(!ok)
     {
+        backend->recordFailure();
         if(!sentAnyBytes)
         {
             if(timedOut)
@@ -873,8 +971,8 @@ void ReverseProxy::handleClient(
         {
             // Never write a second HTTP response once response bytes have started flowing.
             Logger::logError(
-                "Response forwarding interrupted after "
-                + std::to_string(bytesForwarded)
+                "Response forwarding interrupted from backend " + backendLabel
+                + " after " + std::to_string(bytesForwarded)
                 + " bytes ("
                 + std::strerror(forwardErr)
                 + "); closing connection"
@@ -887,11 +985,36 @@ void ReverseProxy::handleClient(
 
     Logger::logConsole(
         "Forwarded " + std::to_string(bytesForwarded)
-        + " bytes for " + method + " " + path
+        + " bytes from backend " + backendLabel
+        + " for " + method + " " + path
         + " in " + std::to_string(elapsedMs) + " ms"
     );
 
     clientFd.shutdownBoth();
+}
+
+std::string ReverseProxy::generateBackendStatsSummary() const
+{
+    std::ostringstream out;
+    out << "Backend distribution summary:\n";
+    for(const auto& node : backends)
+    {
+        out << "  Backend #" << node->id
+            << " (" << node->address() << ")"
+            << " handled " << node->getTotalRequests() << " requests"
+            << " (" << node->getFailedRequests() << " failed)\n";
+    }
+    return out.str();
+}
+
+void ReverseProxy::printBackendStats() const
+{
+    std::string summary = generateBackendStatsSummary();
+    if(!summary.empty() && summary.back() == '\n')
+    {
+        summary.pop_back();
+    }
+    Logger::logConsole(summary);
 }
 
 int ReverseProxy::getListenPort() const
@@ -899,12 +1022,12 @@ int ReverseProxy::getListenPort() const
     return listenPort;
 }
 
-const std::string& ReverseProxy::getBackendHost() const
+size_t ReverseProxy::getBackendCount() const
 {
-    return backendHost;
+    return backends.size();
 }
 
-int ReverseProxy::getBackendPort() const
+size_t ReverseProxy::getWorkerThreadCount() const
 {
-    return backendPort;
+    return workerThreadCount;
 }

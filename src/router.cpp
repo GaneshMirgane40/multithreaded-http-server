@@ -72,3 +72,8 @@ bool Router::isHealthCheck(const std::string& path) const
 {
     return path == "/healthz";
 }
+
+bool Router::isNodeInfo(const std::string& path) const
+{
+    return path == "/node-info";
+}

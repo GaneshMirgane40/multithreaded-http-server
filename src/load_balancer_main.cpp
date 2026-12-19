@@ -1,10 +1,13 @@
+#include "backend_node.h"
 #include "config.h"
 #include "reverse_proxy.h"
 
 #include <csignal>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -40,15 +43,15 @@ void restoreSignalHandlers()
 void printUsage(const char* programName)
 {
     std::cerr
-        << "Usage: " << programName << " [listen_port backend_ip backend_port]\n"
-        << "  listen_port  : frontend TCP port ("
+        << "Usage:\n"
+        << "  " << programName << " <listen_port> <ip:port> [ip:port ...]\n"
+        << "  " << programName << " <listen_port> <backend_ip> <backend_port>  (Phase 1 format)\n"
+        << "  " << programName << "                                            (defaults: 8080 127.0.0.1:9001)\n"
+        << "\n"
+        << "  listen_port : frontend TCP port ("
         << Config::MIN_PORT << "-" << Config::MAX_PORT
         << ", default " << ReverseProxy::DEFAULT_LISTEN_PORT << ")\n"
-        << "  backend_ip   : backend IPv4 address (default "
-        << ReverseProxy::DEFAULT_BACKEND_HOST << ")\n"
-        << "  backend_port : backend TCP port ("
-        << Config::MIN_PORT << "-" << Config::MAX_PORT
-        << ", default " << ReverseProxy::DEFAULT_BACKEND_PORT << ")\n";
+        << "  ip:port     : backend IPv4 address and TCP port\n";
 }
 }
 
@@ -61,19 +64,31 @@ int main(int argc, char* argv[])
     }
 
     int listenPort = ReverseProxy::DEFAULT_LISTEN_PORT;
-    std::string backendHost = ReverseProxy::DEFAULT_BACKEND_HOST;
-    int backendPort = ReverseProxy::DEFAULT_BACKEND_PORT;
+    std::vector<std::shared_ptr<BackendNode>> backends;
 
     if(argc == 1)
     {
+        backends.push_back(
+            std::make_shared<BackendNode>(
+                1,
+                ReverseProxy::DEFAULT_BACKEND_HOST,
+                ReverseProxy::DEFAULT_BACKEND_PORT
+            )
+        );
         std::cout
             << "Using default proxy configuration: listen="
             << listenPort
             << ", backend="
-            << backendHost << ":" << backendPort
+            << backends[0]->address()
             << "\n";
     }
-    else if(argc == 4)
+    else if(argc == 2)
+    {
+        std::cerr << "Error: at least one backend node must be specified.\n";
+        printUsage(argv[0]);
+        return 1;
+    }
+    else
     {
         if(!Config::parsePositiveInt(argv[1], listenPort) || !Config::isValidPort(listenPort))
         {
@@ -84,41 +99,76 @@ int main(int argc, char* argv[])
             return 1;
         }
 
-        backendHost = argv[2];
-        if(!ReverseProxy::isValidIPv4(backendHost))
-        {
-            std::cerr
-                << "Error: invalid backend IPv4 address '" << backendHost << "'.\n";
-            return 1;
-        }
+        // Preserve Phase 1 form: <listen_port> <backend_ip> <backend_port>
+        bool isLegacySingleBackend =
+            (argc == 4)
+            && (std::string(argv[2]).find(':') == std::string::npos)
+            && (std::string(argv[3]).find(':') == std::string::npos);
 
-        if(!Config::parsePositiveInt(argv[3], backendPort) || !Config::isValidPort(backendPort))
+        if(isLegacySingleBackend)
         {
-            std::cerr
-                << "Error: invalid backend port '" << argv[3] << "'. "
-                << "Expected an integer between "
-                << Config::MIN_PORT << " and " << Config::MAX_PORT << ".\n";
-            return 1;
+            std::string backendHost = argv[2];
+            if(!BackendNode::isValidIPv4(backendHost))
+            {
+                std::cerr
+                    << "Error: invalid backend IPv4 address '" << backendHost << "'.\n";
+                return 1;
+            }
+
+            int backendPort = 0;
+            if(!Config::parsePositiveInt(argv[3], backendPort) || !Config::isValidPort(backendPort))
+            {
+                std::cerr
+                    << "Error: invalid backend port '" << argv[3] << "'. "
+                    << "Expected an integer between "
+                    << Config::MIN_PORT << " and " << Config::MAX_PORT << ".\n";
+                return 1;
+            }
+
+            backends.push_back(
+                std::make_shared<BackendNode>(1, std::move(backendHost), backendPort)
+            );
+        }
+        else
+        {
+            for(int i = 2; i < argc; ++i)
+            {
+                std::string host;
+                int port = 0;
+                if(!BackendNode::parseEndpoint(argv[i], host, port))
+                {
+                    std::cerr
+                        << "Error: invalid backend endpoint '" << argv[i] << "'. "
+                        << "Expected ipv4:port with port between "
+                        << Config::MIN_PORT << " and " << Config::MAX_PORT << ".\n";
+                    return 1;
+                }
+
+                backends.push_back(
+                    std::make_shared<BackendNode>(
+                        static_cast<size_t>(i - 1),
+                        std::move(host),
+                        port
+                    )
+                );
+            }
         }
     }
-    else
-    {
-        std::cerr << "Error: expected either 0 arguments (defaults) or 3 arguments.\n";
-        printUsage(argv[0]);
-        return 1;
-    }
 
-    if(listenPort == backendPort && (backendHost == "127.0.0.1" || backendHost == "0.0.0.0"))
+    for(const auto& node : backends)
     {
-        std::cerr
-            << "Error: listen port and backend port cannot both be "
-            << listenPort << " on " << backendHost << " (forwarding loop).\n";
-        return 1;
+        if(listenPort == node->port && (node->host == "127.0.0.1" || node->host == "0.0.0.0"))
+        {
+            std::cerr
+                << "Error: listen port and backend port cannot both be "
+                << listenPort << " on " << node->host << " (forwarding loop).\n";
+            return 1;
+        }
     }
 
     try
     {
-        ReverseProxy proxy(listenPort, backendHost, backendPort);
+        ReverseProxy proxy(listenPort, std::move(backends));
 
         g_proxyPtr = &proxy;
         installSignalHandlers();

@@ -74,6 +74,7 @@ public:
     std::string generateStatsPage() const;
     std::string generateStatsJson() const;
     std::string generateHealthJson(bool healthy) const;
+    std::string generateNodeInfoJson() const;
 };
 
 #endif
