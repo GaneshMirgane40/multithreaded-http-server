@@ -58,6 +58,7 @@ struct BackendNode
     // Thread-safe per-backend observability counters.
     std::atomic<uint64_t> totalRequests;
     std::atomic<uint64_t> failedRequests;
+    std::atomic<uint64_t> failedConnections;
 
     BackendNode(size_t id, std::string host, int port)
         : id(id),
@@ -70,7 +71,8 @@ struct BackendNode
           hasLastSuccess(false),
           lastSuccessTime(),
           totalRequests(0),
-          failedRequests(0)
+          failedRequests(0),
+          failedConnections(0)
     {
     }
 
@@ -179,6 +181,25 @@ struct BackendNode
         };
     }
 
+    // Immediately marks the backend UNHEALTHY after a real request failure so
+    // subsequent incoming requests skip it right away. Recovery remains governed
+    // by HealthMonitor's configured recoveryThreshold.
+    // Returns true if the status transitioned HEALTHY -> UNHEALTHY.
+    bool markUnhealthyFromRequestFailure()
+    {
+        std::lock_guard<std::mutex> lock(healthMutex);
+        ++consecutiveFailures;
+        consecutiveSuccesses = 0;
+        lastCheckSucceeded = false;
+
+        if(status == HealthStatus::HEALTHY)
+        {
+            status = HealthStatus::UNHEALTHY;
+            return true;
+        }
+        return false;
+    }
+
     uint64_t recordRequest()
     {
         return totalRequests.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -186,6 +207,12 @@ struct BackendNode
 
     void recordFailure()
     {
+        failedRequests.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void recordConnectionFailure()
+    {
+        failedConnections.fetch_add(1, std::memory_order_relaxed);
         failedRequests.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -197,6 +224,11 @@ struct BackendNode
     uint64_t getFailedRequests() const
     {
         return failedRequests.load(std::memory_order_relaxed);
+    }
+
+    uint64_t getFailedConnections() const
+    {
+        return failedConnections.load(std::memory_order_relaxed);
     }
 
     static bool isValidIPv4(const std::string& address)

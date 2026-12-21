@@ -227,6 +227,97 @@ std::string formatClientAddress(const sockaddr_in& addr)
     std::string ip = (converted != nullptr) ? ipBuffer : "unknown";
     return ip + ":" + std::to_string(ntohs(addr.sin_port));
 }
+
+bool parseResponseHeaderCompleteness(
+    const std::string& headerSection,
+    const std::string& method,
+    bool& outExpectsBody,
+    bool& outHasContentLength,
+    size_t& outContentLength,
+    std::string& outErrorDetail
+)
+{
+    outExpectsBody = true;
+    outHasContentLength = false;
+    outContentLength = 0;
+
+    size_t firstLineEnd = headerSection.find("\r\n");
+    std::string statusLine = (firstLineEnd == std::string::npos)
+        ? headerSection
+        : headerSection.substr(0, firstLineEnd);
+
+    if(statusLine.rfind("HTTP/", 0) != 0)
+    {
+        outErrorDetail = "invalid HTTP status line";
+        return false;
+    }
+
+    size_t firstSpace = statusLine.find(' ');
+    if(firstSpace == std::string::npos || firstSpace + 4 > statusLine.size())
+    {
+        outErrorDetail = "malformed HTTP status code";
+        return false;
+    }
+
+    std::string codeStr = statusLine.substr(firstSpace + 1, 3);
+    int statusCode = 0;
+    if(!Config::parsePositiveInt(codeStr, statusCode))
+    {
+        outErrorDetail = "non-numeric HTTP status code";
+        return false;
+    }
+
+    outExpectsBody =
+        (method != "HEAD")
+        && !(statusCode >= 100 && statusCode < 200)
+        && statusCode != 204
+        && statusCode != 304;
+
+    if(firstLineEnd == std::string::npos)
+    {
+        return true;
+    }
+
+    size_t pos = firstLineEnd + 2;
+    while(pos < headerSection.size())
+    {
+        size_t lineEnd = headerSection.find("\r\n", pos);
+        std::string line = (lineEnd == std::string::npos)
+            ? headerSection.substr(pos)
+            : headerSection.substr(pos, lineEnd - pos);
+
+        if(line.empty())
+        {
+            break;
+        }
+
+        size_t colonPos = line.find(':');
+        if(colonPos != std::string::npos)
+        {
+            std::string name = toLowerCopy(trimWhitespace(line.substr(0, colonPos)));
+            if(name == "content-length")
+            {
+                std::string value = trimWhitespace(line.substr(colonPos + 1));
+                size_t parsedLength = 0;
+                if(!parseContentLength(value, parsedLength))
+                {
+                    outErrorDetail = "invalid Content-Length in backend response";
+                    return false;
+                }
+                outHasContentLength = true;
+                outContentLength = parsedLength;
+            }
+        }
+
+        if(lineEnd == std::string::npos)
+        {
+            break;
+        }
+        pos = lineEnd + 2;
+    }
+
+    return true;
+}
 }
 
 ReverseProxy::ReverseProxy(
@@ -234,7 +325,13 @@ ReverseProxy::ReverseProxy(
     std::vector<std::shared_ptr<BackendNode>> backendNodes,
     size_t workerThreads
 )
-    : ReverseProxy(listenPort, std::move(backendNodes), workerThreads, HealthMonitor::Options{})
+    : ReverseProxy(
+          listenPort,
+          std::move(backendNodes),
+          workerThreads,
+          HealthMonitor::Options{},
+          DEFAULT_MAX_RETRIES
+      )
 {
 }
 
@@ -242,14 +339,20 @@ ReverseProxy::ReverseProxy(
     int listenPort,
     std::vector<std::shared_ptr<BackendNode>> backendNodes,
     size_t workerThreads,
-    HealthMonitor::Options healthOptions
+    HealthMonitor::Options healthOptions,
+    size_t maxRetries
 )
     : listenSocket(-1),
       running(false),
       listenPort(listenPort),
       workerThreadCount(workerThreads),
+      maxRetries(maxRetries),
       backends(std::move(backendNodes)),
       nextBackendIndex(0),
+      totalRetries(0),
+      failoverAttempts(0),
+      successfulFailovers(0),
+      failedFailovers(0),
       threadPool(workerThreads),
       healthMonitor(backends, healthOptions)
 {
@@ -307,7 +410,19 @@ bool ReverseProxy::isValidIPv4(const std::string& address)
     return BackendNode::isValidIPv4(address);
 }
 
+bool ReverseProxy::isRetryableMethod(const std::string& method)
+{
+    return method == "GET" || method == "HEAD";
+}
+
 std::shared_ptr<BackendNode> ReverseProxy::selectNextBackend() const
+{
+    return selectNextBackend({});
+}
+
+std::shared_ptr<BackendNode> ReverseProxy::selectNextBackend(
+    const std::vector<size_t>& excludedIds
+) const
 {
     std::lock_guard<std::mutex> lock(selectionMutex);
 
@@ -320,10 +435,18 @@ std::shared_ptr<BackendNode> ReverseProxy::selectNextBackend() const
     for(size_t offset = 0; offset < count; ++offset)
     {
         size_t index = (nextBackendIndex + offset) % count;
-        if(backends[index]->isHealthy())
+        const auto& candidate = backends[index];
+
+        bool excluded = std::find(
+            excludedIds.begin(),
+            excludedIds.end(),
+            candidate->id
+        ) != excludedIds.end();
+
+        if(!excluded && candidate->isHealthy())
         {
             nextBackendIndex = (index + 1) % count;
-            return backends[index];
+            return candidate;
         }
     }
 
@@ -403,6 +526,7 @@ bool ReverseProxy::start()
         "Reverse proxy listening on port "
         + std::to_string(listenPort)
         + " with " + std::to_string(workerThreadCount) + " worker threads"
+        + ", maxRetries=" + std::to_string(maxRetries)
         + " -> backends [" + backendList.str() + "]"
     );
 
@@ -760,21 +884,54 @@ bool ReverseProxy::readClientRequest(
     return true;
 }
 
+void ReverseProxy::reportBackendFailure(
+    BackendNode& backend,
+    bool isConnectFailure,
+    const std::string& reason
+)
+{
+    if(isConnectFailure)
+    {
+        backend.recordConnectionFailure();
+    }
+    else
+    {
+        backend.recordFailure();
+    }
+
+    if(backend.markUnhealthyFromRequestFailure())
+    {
+        Logger::logError(
+            "Backend #" + std::to_string(backend.id)
+            + " (" + backend.address() + ") marked UNHEALTHY after request failure"
+            + " (reason=" + reason + ")"
+        );
+    }
+}
+
 bool ReverseProxy::forwardResponse(
     int backendFd,
     int clientFd,
+    const std::string& method,
+    bool bufferBeforeCommit,
     size_t& outBytesForwarded,
-    bool& outSentAnyBytes,
+    bool& outCommittedToClient,
+    bool& outClientWriteFailed,
     bool& outTimedOut,
-    int& outError
+    int& outError,
+    std::string& outFailureDetail
 ) const
 {
     outBytesForwarded = 0;
-    outSentAnyBytes = false;
+    outCommittedToClient = false;
+    outClientWriteFailed = false;
     outTimedOut = false;
     outError = 0;
+    outFailureDetail.clear();
 
     char buffer[RECV_BUFFER_SIZE];
+    std::string responseBuffer;
+    bool streaming = !bufferBeforeCommit;
 
     while(true)
     {
@@ -788,6 +945,11 @@ bool ReverseProxy::forwardResponse(
             if(errno == EAGAIN || errno == EWOULDBLOCK)
             {
                 outTimedOut = true;
+                outFailureDetail = "timed out waiting for backend response";
+            }
+            else
+            {
+                outFailureDetail = std::strerror(errno);
             }
             outError = errno;
             return false;
@@ -795,21 +957,136 @@ bool ReverseProxy::forwardResponse(
 
         if(n == 0)
         {
-            // Backend closed connection cleanly (matches Phase 0 Connection: close behavior).
-            return outSentAnyBytes;
+            break;
         }
 
-        if(!SocketUtils::sendAll(clientFd, buffer, static_cast<size_t>(n)))
+        if(streaming)
         {
-            outError = errno;
-            // Mark that we attempted/started sending so we never emit a second HTTP response.
-            outSentAnyBytes = true;
+            size_t sentBytes = 0;
+            int sendErr = 0;
+            outCommittedToClient = true;
+            if(!SocketUtils::sendAllWithProgress(clientFd, buffer, static_cast<size_t>(n), sentBytes, sendErr))
+            {
+                outClientWriteFailed = true;
+                outError = sendErr;
+                outFailureDetail = std::string("failed writing response to client: ") + std::strerror(sendErr);
+                return false;
+            }
+            outBytesForwarded += sentBytes;
+        }
+        else
+        {
+            // Flush and switch to streaming only if the response exceeds the buffer cap.
+            if(responseBuffer.size() + static_cast<size_t>(n) > MAX_BUFFERED_RESPONSE_SIZE)
+            {
+                outCommittedToClient = true;
+                size_t sentBytes = 0;
+                int sendErr = 0;
+                if(!responseBuffer.empty())
+                {
+                    if(!SocketUtils::sendAllWithProgress(
+                           clientFd,
+                           responseBuffer.data(),
+                           responseBuffer.size(),
+                           sentBytes,
+                           sendErr))
+                    {
+                        outClientWriteFailed = true;
+                        outError = sendErr;
+                        outFailureDetail = std::string("failed writing buffered response to client: ") + std::strerror(sendErr);
+                        return false;
+                    }
+                    outBytesForwarded += sentBytes;
+                    responseBuffer.clear();
+                }
+
+                if(!SocketUtils::sendAllWithProgress(clientFd, buffer, static_cast<size_t>(n), sentBytes, sendErr))
+                {
+                    outClientWriteFailed = true;
+                    outError = sendErr;
+                    outFailureDetail = std::string("failed writing response to client: ") + std::strerror(sendErr);
+                    return false;
+                }
+                outBytesForwarded += sentBytes;
+                streaming = true;
+            }
+            else
+            {
+                responseBuffer.append(buffer, static_cast<size_t>(n));
+            }
+        }
+    }
+
+    if(streaming)
+    {
+        if(!outCommittedToClient)
+        {
+            outFailureDetail = "backend closed connection without sending a response";
             return false;
         }
-
-        outSentAnyBytes = true;
-        outBytesForwarded += static_cast<size_t>(n);
+        return true;
     }
+
+    // Validate the buffered response before committing a single byte to the client.
+    if(responseBuffer.empty())
+    {
+        outFailureDetail = "backend closed connection without sending a response";
+        return false;
+    }
+
+    size_t headerEnd = responseBuffer.find("\r\n\r\n");
+    if(headerEnd == std::string::npos)
+    {
+        outFailureDetail = "incomplete HTTP response headers from backend";
+        return false;
+    }
+
+    std::string headerSection = responseBuffer.substr(0, headerEnd);
+    bool expectsBody = true;
+    bool hasContentLength = false;
+    size_t declaredContentLength = 0;
+    if(!parseResponseHeaderCompleteness(
+           headerSection,
+           method,
+           expectsBody,
+           hasContentLength,
+           declaredContentLength,
+           outFailureDetail))
+    {
+        return false;
+    }
+
+    size_t bodyReceived = responseBuffer.size() - (headerEnd + 4);
+    if(expectsBody && hasContentLength && bodyReceived < declaredContentLength)
+    {
+        outFailureDetail =
+            "incomplete HTTP response body (received "
+            + std::to_string(bodyReceived)
+            + " of "
+            + std::to_string(declaredContentLength)
+            + " bytes)";
+        return false;
+    }
+
+    // Complete and validated: commit the entire response to the client now.
+    outCommittedToClient = true;
+    size_t sentBytes = 0;
+    int sendErr = 0;
+    if(!SocketUtils::sendAllWithProgress(
+           clientFd,
+           responseBuffer.data(),
+           responseBuffer.size(),
+           sentBytes,
+           sendErr))
+    {
+        outClientWriteFailed = true;
+        outError = sendErr;
+        outFailureDetail = std::string("failed writing response to client: ") + std::strerror(sendErr);
+        return false;
+    }
+
+    outBytesForwarded = sentBytes;
+    return true;
 }
 
 void ReverseProxy::sendErrorResponse(
@@ -910,7 +1187,13 @@ void ReverseProxy::handleClient(
         return;
     }
 
-    std::shared_ptr<BackendNode> backend = selectNextBackend();
+    const bool retryable = isRetryableMethod(method);
+    const size_t maxAttempts = std::min(backends.size(), size_t{1} + maxRetries);
+
+    std::vector<size_t> attemptedIds;
+    attemptedIds.reserve(maxAttempts);
+
+    std::shared_ptr<BackendNode> backend = selectNextBackend(attemptedIds);
     if(!backend)
     {
         Logger::logError(
@@ -926,131 +1209,220 @@ void ReverseProxy::handleClient(
         return;
     }
 
-    uint64_t backendReqNumber = backend->recordRequest();
-    std::string backendLabel =
-        "#" + std::to_string(backend->id) + " (" + backend->address() + ")";
+    bool triggeredFailover = false;
+    bool lastFailureWasTimeout = false;
+    bool committedToClient = false;
+    size_t attempt = 0;
 
-    Logger::logConsole(
-        "Request " + method + " " + path
-        + " from " + clientLabel
-        + " -> backend " + backendLabel
-        + " [node_req=" + std::to_string(backendReqNumber) + "]"
-    );
-
-    int connectErr = 0;
-    SocketFd backendFd = connectToBackend(*backend, connectErr);
-    if(!backendFd.valid())
+    while(backend && attempt < maxAttempts)
     {
-        backend->recordFailure();
-        Logger::logError(
-            "Backend connection failed " + backendLabel + ": "
-            + std::strerror(connectErr)
-        );
-        sendErrorResponse(
-            clientFd.get(),
-            502,
-            "Bad Gateway",
-            "502 Bad Gateway: unable to connect to backend server\n"
-        );
-        clientFd.shutdownBoth();
-        return;
-    }
+        attemptedIds.push_back(backend->id);
+        uint64_t backendReqNumber = backend->recordRequest();
+        std::string backendLabel =
+            "#" + std::to_string(backend->id) + " (" + backend->address() + ")";
 
-    Logger::logConsole("Connected to backend " + backendLabel);
-
-    if(!SocketUtils::sendAll(backendFd.get(), rawRequest.data(), rawRequest.size()))
-    {
-        backend->recordFailure();
-        Logger::logError(
-            "Failed forwarding request to backend " + backendLabel + ": "
-            + std::strerror(errno)
-        );
-        sendErrorResponse(
-            clientFd.get(),
-            502,
-            "Bad Gateway",
-            "502 Bad Gateway: failed forwarding request to backend server\n"
-        );
-        backendFd.shutdownBoth();
-        clientFd.shutdownBoth();
-        return;
-    }
-
-    size_t bytesForwarded = 0;
-    bool sentAnyBytes = false;
-    bool timedOut = false;
-    int forwardErr = 0;
-
-    bool ok = forwardResponse(
-        backendFd.get(),
-        clientFd.get(),
-        bytesForwarded,
-        sentAnyBytes,
-        timedOut,
-        forwardErr
-    );
-
-    backendFd.shutdownBoth();
-
-    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - startTime
-    ).count();
-
-    if(!ok)
-    {
-        backend->recordFailure();
-        if(!sentAnyBytes)
+        if(attempt == 0)
         {
-            if(timedOut)
-            {
-                Logger::logError(
-                    "Backend " + backendLabel + " timed out before sending response"
-                );
-                sendErrorResponse(
-                    clientFd.get(),
-                    504,
-                    "Gateway Timeout",
-                    "504 Gateway Timeout: backend did not respond in time\n"
-                );
-            }
-            else
-            {
-                std::string detail = (forwardErr != 0)
-                    ? std::strerror(forwardErr)
-                    : "backend closed connection without sending a response";
-                Logger::logError(
-                    "Backend " + backendLabel + " response error: " + detail
-                );
-                sendErrorResponse(
-                    clientFd.get(),
-                    502,
-                    "Bad Gateway",
-                    "502 Bad Gateway: invalid response from backend server\n"
-                );
-            }
-        }
-        else
-        {
-            // Never write a second HTTP response once response bytes have started flowing.
-            Logger::logError(
-                "Response forwarding interrupted from backend " + backendLabel
-                + " after " + std::to_string(bytesForwarded)
-                + " bytes ("
-                + std::strerror(forwardErr)
-                + "); closing connection"
+            Logger::logConsole(
+                "Request " + method + " " + path
+                + " from " + clientLabel
+                + " -> backend " + backendLabel
+                + " [node_req=" + std::to_string(backendReqNumber) + "]"
             );
         }
 
-        clientFd.shutdownBoth();
-        return;
+        std::string failureStage;
+        std::string failureDetail;
+        bool isConnectFailure = false;
+        bool failureTimedOut = false;
+        bool clientWriteFailed = false;
+        bool attemptSucceeded = false;
+        size_t bytesForwarded = 0;
+
+        // Scenario A: Connect to selected backend
+        int connectErr = 0;
+        SocketFd backendFd = connectToBackend(*backend, connectErr);
+        if(!backendFd.valid())
+        {
+            isConnectFailure = true;
+            failureStage = "connection failed";
+            failureDetail = std::strerror(connectErr);
+        }
+        else
+        {
+            Logger::logConsole("Connected to backend " + backendLabel);
+
+            // Scenario B: Transmit preserved raw HTTP request
+            size_t reqBytesSent = 0;
+            int sendErr = 0;
+            if(!SocketUtils::sendAllWithProgress(
+                   backendFd.get(),
+                   rawRequest.data(),
+                   rawRequest.size(),
+                   reqBytesSent,
+                   sendErr))
+            {
+                failureStage = "request send failed";
+                failureDetail =
+                    std::string(std::strerror(sendErr))
+                    + " (sent " + std::to_string(reqBytesSent)
+                    + "/" + std::to_string(rawRequest.size()) + " bytes)";
+            }
+            else
+            {
+                // Scenario C: Receive response (buffered for GET/HEAD so incomplete
+                // responses can safely fail over before sending anything to the client).
+                int forwardErr = 0;
+                attemptSucceeded = forwardResponse(
+                    backendFd.get(),
+                    clientFd.get(),
+                    method,
+                    retryable,
+                    bytesForwarded,
+                    committedToClient,
+                    clientWriteFailed,
+                    failureTimedOut,
+                    forwardErr,
+                    failureDetail
+                );
+
+                if(!attemptSucceeded && !clientWriteFailed)
+                {
+                    failureStage = failureTimedOut ? "response timed out" : "response failed";
+                }
+            }
+
+            backendFd.shutdownBoth();
+        }
+
+        if(attemptSucceeded)
+        {
+            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - startTime
+            ).count();
+
+            if(triggeredFailover)
+            {
+                successfulFailovers.fetch_add(1, std::memory_order_relaxed);
+                Logger::logConsole(
+                    "Request successfully recovered through backend "
+                    + std::to_string(backend->port) + "."
+                );
+            }
+
+            Logger::logConsole(
+                "Forwarded " + std::to_string(bytesForwarded)
+                + " bytes from backend " + backendLabel
+                + " for " + method + " " + path
+                + " in " + std::to_string(elapsedMs) + " ms"
+            );
+
+            clientFd.shutdownBoth();
+            return;
+        }
+
+        // If writing to the client socket failed, do not blame/mark the backend or retry.
+        if(clientWriteFailed)
+        {
+            Logger::logError(
+                "Client write failed for " + method + " " + path
+                + " from " + clientLabel + ": " + failureDetail
+            );
+            clientFd.shutdownBoth();
+            return;
+        }
+
+        reportBackendFailure(*backend, isConnectFailure, failureDetail);
+        lastFailureWasTimeout = failureTimedOut;
+
+        // If response bytes were already committed to the client, never retry or send
+        // a second HTTP response.
+        if(committedToClient)
+        {
+            Logger::logError(
+                "Response forwarding interrupted from backend " + backendLabel
+                + " after " + std::to_string(bytesForwarded)
+                + " bytes (" + failureDetail + "); closing connection"
+            );
+            clientFd.shutdownBoth();
+            return;
+        }
+
+        if(!retryable)
+        {
+            Logger::logError(
+                "Backend " + std::to_string(backend->port)
+                + " " + failureStage + " (" + failureDetail + ") "
+                + "for non-idempotent method " + method
+                + "; automatic retry skipped."
+            );
+            break;
+        }
+
+        if(attempt + 1 >= maxAttempts)
+        {
+            Logger::logError(
+                "Backend " + std::to_string(backend->port)
+                + " " + failureStage + " (" + failureDetail + "). "
+                + "Retry limit reached (" + std::to_string(attempt)
+                + "/" + std::to_string(maxRetries) + " retries used)."
+            );
+            break;
+        }
+
+        std::shared_ptr<BackendNode> nextBackend = selectNextBackend(attemptedIds);
+        if(!nextBackend)
+        {
+            Logger::logError(
+                "Backend " + std::to_string(backend->port)
+                + " " + failureStage + " (" + failureDetail + "). "
+                + "No alternate healthy backend available."
+            );
+            break;
+        }
+
+        if(!triggeredFailover)
+        {
+            triggeredFailover = true;
+            failoverAttempts.fetch_add(1, std::memory_order_relaxed);
+        }
+        totalRetries.fetch_add(1, std::memory_order_relaxed);
+
+        Logger::logError(
+            "Backend " + std::to_string(backend->port)
+            + " " + failureStage + " (" + failureDetail + "). "
+            + "Retrying request on backend " + std::to_string(nextBackend->port)
+            + " (retry " + std::to_string(attempt + 1)
+            + "/" + std::to_string(maxRetries) + ")."
+        );
+
+        backend = std::move(nextBackend);
+        ++attempt;
     }
 
-    Logger::logConsole(
-        "Forwarded " + std::to_string(bytesForwarded)
-        + " bytes from backend " + backendLabel
-        + " for " + method + " " + path
-        + " in " + std::to_string(elapsedMs) + " ms"
-    );
+    if(triggeredFailover)
+    {
+        failedFailovers.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    if(lastFailureWasTimeout)
+    {
+        sendErrorResponse(
+            clientFd.get(),
+            504,
+            "Gateway Timeout",
+            "504 Gateway Timeout: backend did not respond in time\n"
+        );
+    }
+    else
+    {
+        sendErrorResponse(
+            clientFd.get(),
+            502,
+            "Bad Gateway",
+            "502 Bad Gateway: unable to complete request via backend servers\n"
+        );
+    }
 
     clientFd.shutdownBoth();
 }
@@ -1058,7 +1430,15 @@ void ReverseProxy::handleClient(
 std::string ReverseProxy::generateBackendsJson() const
 {
     std::ostringstream out;
-    out << "{\n  \"backends\": [\n";
+    out << "{\n"
+        << "  \"failover\": {\n"
+        << "    \"maxRetries\": " << maxRetries << ",\n"
+        << "    \"failoverAttempts\": " << failoverAttempts.load(std::memory_order_relaxed) << ",\n"
+        << "    \"successfulFailovers\": " << successfulFailovers.load(std::memory_order_relaxed) << ",\n"
+        << "    \"failedFailovers\": " << failedFailovers.load(std::memory_order_relaxed) << ",\n"
+        << "    \"totalRetries\": " << totalRetries.load(std::memory_order_relaxed) << "\n"
+        << "  },\n"
+        << "  \"backends\": [\n";
 
     for(size_t i = 0; i < backends.size(); ++i)
     {
@@ -1074,7 +1454,8 @@ std::string ReverseProxy::generateBackendsJson() const
             << "      \"consecutiveSuccesses\": " << snap.consecutiveSuccesses << ",\n"
             << "      \"lastCheckSucceeded\": " << (snap.lastCheckSucceeded ? "true" : "false") << ",\n"
             << "      \"totalRequests\": " << node->getTotalRequests() << ",\n"
-            << "      \"failedRequests\": " << node->getFailedRequests() << "\n"
+            << "      \"failedRequests\": " << node->getFailedRequests() << ",\n"
+            << "      \"failedConnections\": " << node->getFailedConnections() << "\n"
             << "    }";
 
         if(i + 1 < backends.size())
@@ -1097,8 +1478,15 @@ std::string ReverseProxy::generateBackendStatsSummary() const
         out << "  Backend #" << node->id
             << " (" << node->address() << ")"
             << " handled " << node->getTotalRequests() << " requests"
-            << " (" << node->getFailedRequests() << " failed)\n";
+            << " (" << node->getFailedRequests() << " failed, "
+            << node->getFailedConnections() << " connect failures)\n";
     }
+    out << "Failover summary: "
+        << "failoverAttempts=" << failoverAttempts.load(std::memory_order_relaxed)
+        << ", successfulFailovers=" << successfulFailovers.load(std::memory_order_relaxed)
+        << ", failedFailovers=" << failedFailovers.load(std::memory_order_relaxed)
+        << ", totalRetries=" << totalRetries.load(std::memory_order_relaxed)
+        << "\n";
     return out.str();
 }
 
@@ -1125,4 +1513,9 @@ size_t ReverseProxy::getBackendCount() const
 size_t ReverseProxy::getWorkerThreadCount() const
 {
     return workerThreadCount;
+}
+
+size_t ReverseProxy::getMaxRetries() const
+{
+    return maxRetries;
 }

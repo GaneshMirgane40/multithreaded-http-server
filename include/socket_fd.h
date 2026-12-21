@@ -81,12 +81,17 @@ public:
 
 namespace SocketUtils
 {
-inline bool sendAll(
+inline bool sendAllWithProgress(
     int fd,
     const char* data,
-    size_t size
+    size_t size,
+    size_t& outBytesSent,
+    int& outError
 )
 {
+    outBytesSent = 0;
+    outError = 0;
+
     const char* ptr = data;
     size_t remaining = size;
 
@@ -105,19 +110,33 @@ inline bool sendAll(
             {
                 continue;
             }
+            outError = errno;
             return false;
         }
 
         if(sent == 0)
         {
+            outError = EPIPE;
             return false;
         }
 
         ptr += sent;
+        outBytesSent += static_cast<size_t>(sent);
         remaining -= static_cast<size_t>(sent);
     }
 
     return true;
+}
+
+inline bool sendAll(
+    int fd,
+    const char* data,
+    size_t size
+)
+{
+    size_t bytesSent = 0;
+    int error = 0;
+    return sendAllWithProgress(fd, data, size, bytesSent, error);
 }
 
 inline bool setSocketTimeouts(
