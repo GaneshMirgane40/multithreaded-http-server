@@ -44,13 +44,19 @@ void printUsage(const char* programName)
 {
     std::cerr
         << "Usage:\n"
-        << "  " << programName << " <listen_port> <ip:port> [ip:port ...]\n"
-        << "  " << programName << " <listen_port> <backend_ip> <backend_port>  (Phase 1 format)\n"
-        << "  " << programName << "                                            (defaults: 8080 127.0.0.1:9001)\n"
+        << "  " << programName << " <listen_port> <workers> <max_queue> <ip:port> [ip:port ...]\n"
+        << "  " << programName << " <listen_port> <ip:port> [ip:port ...]                      (default workers="
+        << ReverseProxy::DEFAULT_WORKER_THREADS << ", queue=" << ReverseProxy::DEFAULT_MAX_QUEUE_SIZE << ")\n"
+        << "  " << programName << " <listen_port> <backend_ip> <backend_port>                  (Phase 1 format)\n"
+        << "  " << programName << "                                                            (defaults: 8080 8 256 127.0.0.1:9001)\n"
         << "\n"
         << "  listen_port : frontend TCP port ("
         << Config::MIN_PORT << "-" << Config::MAX_PORT
         << ", default " << ReverseProxy::DEFAULT_LISTEN_PORT << ")\n"
+        << "  workers     : proxy worker thread count (>= 1, default "
+        << ReverseProxy::DEFAULT_WORKER_THREADS << ")\n"
+        << "  max_queue   : maximum pending task queue capacity (>= 1, default "
+        << ReverseProxy::DEFAULT_MAX_QUEUE_SIZE << ")\n"
         << "  ip:port     : backend IPv4 address and TCP port\n";
 }
 }
@@ -64,6 +70,8 @@ int main(int argc, char* argv[])
     }
 
     int listenPort = ReverseProxy::DEFAULT_LISTEN_PORT;
+    size_t workerThreads = ReverseProxy::DEFAULT_WORKER_THREADS;
+    size_t maxQueueSize = ReverseProxy::DEFAULT_MAX_QUEUE_SIZE;
     std::vector<std::shared_ptr<BackendNode>> backends;
 
     if(argc == 1)
@@ -78,8 +86,9 @@ int main(int argc, char* argv[])
         std::cout
             << "Using default proxy configuration: listen="
             << listenPort
-            << ", backend="
-            << backends[0]->address()
+            << ", workers=" << workerThreads
+            << ", maxQueue=" << maxQueueSize
+            << ", backend=" << backends[0]->address()
             << "\n";
     }
     else if(argc == 2)
@@ -102,6 +111,12 @@ int main(int argc, char* argv[])
         // Preserve Phase 1 form: <listen_port> <backend_ip> <backend_port>
         bool isLegacySingleBackend =
             (argc == 4)
+            && (std::string(argv[2]).find(':') == std::string::npos)
+            && (std::string(argv[3]).find(':') == std::string::npos);
+
+        // Phase 5 form: <listen_port> <workers> <max_queue> <ip:port> [ip:port ...]
+        bool isExplicitConcurrencyForm =
+            (argc >= 5)
             && (std::string(argv[2]).find(':') == std::string::npos)
             && (std::string(argv[3]).find(':') == std::string::npos);
 
@@ -131,7 +146,34 @@ int main(int argc, char* argv[])
         }
         else
         {
-            for(int i = 2; i < argc; ++i)
+            int backendStartIdx = 2;
+
+            if(isExplicitConcurrencyForm)
+            {
+                int parsedWorkers = 0;
+                if(!Config::parsePositiveInt(argv[2], parsedWorkers))
+                {
+                    std::cerr
+                        << "Error: invalid worker thread count '" << argv[2] << "'. "
+                        << "Expected a positive integer (>= 1).\n";
+                    return 1;
+                }
+
+                int parsedQueueSize = 0;
+                if(!Config::parsePositiveInt(argv[3], parsedQueueSize))
+                {
+                    std::cerr
+                        << "Error: invalid max queue capacity '" << argv[3] << "'. "
+                        << "Expected a positive integer (>= 1).\n";
+                    return 1;
+                }
+
+                workerThreads = static_cast<size_t>(parsedWorkers);
+                maxQueueSize = static_cast<size_t>(parsedQueueSize);
+                backendStartIdx = 4;
+            }
+
+            for(int i = backendStartIdx; i < argc; ++i)
             {
                 std::string host;
                 int port = 0;
@@ -146,7 +188,7 @@ int main(int argc, char* argv[])
 
                 backends.push_back(
                     std::make_shared<BackendNode>(
-                        static_cast<size_t>(i - 1),
+                        static_cast<size_t>(i - backendStartIdx + 1),
                         std::move(host),
                         port
                     )
@@ -168,7 +210,12 @@ int main(int argc, char* argv[])
 
     try
     {
-        ReverseProxy proxy(listenPort, std::move(backends));
+        ReverseProxy proxy(
+            listenPort,
+            std::move(backends),
+            workerThreads,
+            maxQueueSize
+        );
 
         g_proxyPtr = &proxy;
         installSignalHandlers();

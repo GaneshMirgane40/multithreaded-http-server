@@ -323,12 +323,14 @@ bool parseResponseHeaderCompleteness(
 ReverseProxy::ReverseProxy(
     int listenPort,
     std::vector<std::shared_ptr<BackendNode>> backendNodes,
-    size_t workerThreads
+    size_t workerThreads,
+    size_t maxQueueSize
 )
     : ReverseProxy(
           listenPort,
           std::move(backendNodes),
           workerThreads,
+          maxQueueSize,
           HealthMonitor::Options{},
           DEFAULT_MAX_RETRIES
       )
@@ -339,6 +341,7 @@ ReverseProxy::ReverseProxy(
     int listenPort,
     std::vector<std::shared_ptr<BackendNode>> backendNodes,
     size_t workerThreads,
+    size_t maxQueueSize,
     HealthMonitor::Options healthOptions,
     size_t maxRetries
 )
@@ -346,6 +349,7 @@ ReverseProxy::ReverseProxy(
       running(false),
       listenPort(listenPort),
       workerThreadCount(workerThreads),
+      maxQueueSize(maxQueueSize),
       maxRetries(maxRetries),
       backends(std::move(backendNodes)),
       nextBackendIndex(0),
@@ -353,7 +357,9 @@ ReverseProxy::ReverseProxy(
       failoverAttempts(0),
       successfulFailovers(0),
       failedFailovers(0),
-      threadPool(workerThreads),
+      acceptedConnections(0),
+      overloadedConnections(0),
+      threadPool(workerThreads, maxQueueSize, ProxyThreadPool::ShutdownPolicy::Drain),
       healthMonitor(backends, healthOptions)
 {
     if(!Config::isValidPort(this->listenPort))
@@ -387,12 +393,14 @@ ReverseProxy::ReverseProxy(
     int listenPort,
     std::string backendHost,
     int backendPort,
-    size_t workerThreads
+    size_t workerThreads,
+    size_t maxQueueSize
 )
     : ReverseProxy(
           listenPort,
           {std::make_shared<BackendNode>(1, std::move(backendHost), backendPort)},
-          workerThreads
+          workerThreads,
+          maxQueueSize
       )
 {
 }
@@ -526,6 +534,7 @@ bool ReverseProxy::start()
         "Reverse proxy listening on port "
         + std::to_string(listenPort)
         + " with " + std::to_string(workerThreadCount) + " worker threads"
+        + ", maxQueueSize=" + std::to_string(maxQueueSize)
         + ", maxRetries=" + std::to_string(maxRetries)
         + " -> backends [" + backendList.str() + "]"
     );
@@ -585,33 +594,71 @@ void ReverseProxy::run()
             continue;
         }
 
-        SocketFd clientGuard(rawClientFd);
+        // Transfer ownership to a shared RAII SocketFd so the descriptor is
+        // guaranteed to close on every path (accepted, rejected, cancelled, or error).
+        auto clientSocketPtr = std::make_shared<SocketFd>(rawClientFd);
+        acceptedConnections.fetch_add(1, std::memory_order_relaxed);
         std::string clientLabel = formatClientAddress(clientAddr);
-        int fdForWorker = clientGuard.release();
 
-        bool enqueued = false;
+        ProxyThreadPool::EnqueueResult enqueueResult =
+            ProxyThreadPool::EnqueueResult::ShuttingDown;
+
         try
         {
-            enqueued = threadPool.enqueue(
-                [this, fdForWorker, clientLabel]()
+            enqueueResult = threadPool.tryEnqueue(
+                [this, clientSocketPtr, clientLabel]()
                 {
-                    handleClient(fdForWorker, clientLabel);
+                    int ownedFd = clientSocketPtr->release();
+                    if(ownedFd >= 0)
+                    {
+                        handleClient(ownedFd, clientLabel);
+                    }
                 }
             );
         }
-        catch(...)
+        catch(const std::exception& e)
         {
-            ::close(fdForWorker);
-            throw;
+            Logger::logError(
+                std::string("Failed to enqueue client connection: ") + e.what()
+            );
+            sendOverloadResponse(clientSocketPtr->get());
+            clientSocketPtr->shutdownBoth();
+            continue;
         }
 
-        if(!enqueued)
+        if(enqueueResult == ProxyThreadPool::EnqueueResult::QueueFull)
         {
-            ::close(fdForWorker);
+            uint64_t rejectedCount =
+                overloadedConnections.fetch_add(1, std::memory_order_relaxed) + 1;
+
+            // Log occasionally to avoid flooding under heavy overload while keeping visibility.
+            if(rejectedCount == 1 || rejectedCount % 50 == 0)
+            {
+                Logger::logError(
+                    "Proxy task queue full (capacity="
+                    + std::to_string(maxQueueSize)
+                    + "); rejecting connection with 503 (totalRejected="
+                    + std::to_string(rejectedCount) + ")"
+                );
+            }
+
+            sendOverloadResponse(clientSocketPtr->get());
+            clientSocketPtr->shutdownBoth();
+            continue;
+        }
+
+        if(enqueueResult == ProxyThreadPool::EnqueueResult::ShuttingDown)
+        {
+            clientSocketPtr->shutdownBoth();
             break;
         }
     }
 
+    // Documented shutdown order:
+    //   1. Stop accepting new client connections (closeListenSocket)
+    //   2. Stop and join background health-monitoring thread
+    //   3. Shut down and join proxy worker pool (draining accepted queued tasks)
+    //   4. Print final summary; backend registry & metrics destroy afterwards
     closeListenSocket();
     healthMonitor.stop();
     threadPool.shutdown();
@@ -1107,6 +1154,27 @@ void ReverseProxy::sendErrorResponse(
     SocketUtils::sendAll(clientFd, response.data(), response.size());
 }
 
+void ReverseProxy::sendOverloadResponse(int clientFd)
+{
+    if(clientFd < 0)
+    {
+        return;
+    }
+
+    // Non-blocking best-effort 503 response so a slow client cannot stall
+    // the accept loop when the task queue is saturated.
+    static const char kResponse[] =
+        "HTTP/1.1 503 Service Unavailable\r\n"
+        "Content-Type: text/plain\r\n"
+        "Content-Length: 52\r\n"
+        "Retry-After: 1\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "503 Service Unavailable: proxy task queue is full\n";
+
+    ::send(clientFd, kResponse, sizeof(kResponse) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+}
+
 void ReverseProxy::handleClient(
     int clientSocket,
     const std::string& clientLabel
@@ -1171,6 +1239,42 @@ void ReverseProxy::handleClient(
         }
 
         std::string body = generateBackendsJson();
+        std::string response =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "Connection: close\r\n"
+            "\r\n";
+        if(method == "GET")
+        {
+            response += body;
+        }
+
+        SocketUtils::sendAll(clientFd.get(), response.data(), response.size());
+        clientFd.shutdownBoth();
+        return;
+    }
+
+    // Proxy-local concurrency & worker-pool observability endpoint (never forwarded).
+    if(path == "/proxy-stats")
+    {
+        if(method != "GET" && method != "HEAD")
+        {
+            const std::string body = "405 Method Not Allowed\n";
+            std::string response =
+                "HTTP/1.1 405 Method Not Allowed\r\n"
+                "Content-Type: text/plain\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                "Allow: GET, HEAD\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                + body;
+            SocketUtils::sendAll(clientFd.get(), response.data(), response.size());
+            clientFd.shutdownBoth();
+            return;
+        }
+
+        std::string body = generateProxyStatsJson();
         std::string response =
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: application/json\r\n"
@@ -1469,8 +1573,42 @@ std::string ReverseProxy::generateBackendsJson() const
     return out.str();
 }
 
+std::string ReverseProxy::generateProxyStatsJson() const
+{
+    ProxyThreadPool::Stats poolStats = threadPool.getStats();
+
+    std::ostringstream out;
+    out << "{\n"
+        << "  \"workers\": {\n"
+        << "    \"configured\": " << poolStats.workerCount << ",\n"
+        << "    \"active\": " << poolStats.activeWorkers << "\n"
+        << "  },\n"
+        << "  \"queue\": {\n"
+        << "    \"pending\": " << poolStats.pendingTasks << ",\n"
+        << "    \"capacity\": " << poolStats.maxQueueSize << ",\n"
+        << "    \"peak\": " << poolStats.peakQueueSize << "\n"
+        << "  },\n"
+        << "  \"connections\": {\n"
+        << "    \"accepted\": " << acceptedConnections.load(std::memory_order_relaxed) << ",\n"
+        << "    \"completed\": " << poolStats.completedTasks << ",\n"
+        << "    \"rejectedOverload\": " << overloadedConnections.load(std::memory_order_relaxed) << ",\n"
+        << "    \"failedTasks\": " << poolStats.failedTasks << ",\n"
+        << "    \"cancelledTasks\": " << poolStats.cancelledTasks << "\n"
+        << "  },\n"
+        << "  \"failover\": {\n"
+        << "    \"maxRetries\": " << maxRetries << ",\n"
+        << "    \"failoverAttempts\": " << failoverAttempts.load(std::memory_order_relaxed) << ",\n"
+        << "    \"successfulFailovers\": " << successfulFailovers.load(std::memory_order_relaxed) << ",\n"
+        << "    \"failedFailovers\": " << failedFailovers.load(std::memory_order_relaxed) << ",\n"
+        << "    \"totalRetries\": " << totalRetries.load(std::memory_order_relaxed) << "\n"
+        << "  }\n"
+        << "}";
+    return out.str();
+}
+
 std::string ReverseProxy::generateBackendStatsSummary() const
 {
+    ProxyThreadPool::Stats poolStats = threadPool.getStats();
     std::ostringstream out;
     out << "Backend distribution summary:\n";
     for(const auto& node : backends)
@@ -1486,6 +1624,16 @@ std::string ReverseProxy::generateBackendStatsSummary() const
         << ", successfulFailovers=" << successfulFailovers.load(std::memory_order_relaxed)
         << ", failedFailovers=" << failedFailovers.load(std::memory_order_relaxed)
         << ", totalRetries=" << totalRetries.load(std::memory_order_relaxed)
+        << "\n";
+    out << "Concurrency summary: "
+        << "workers=" << poolStats.workerCount
+        << ", queueCapacity=" << poolStats.maxQueueSize
+        << ", peakQueue=" << poolStats.peakQueueSize
+        << ", accepted=" << acceptedConnections.load(std::memory_order_relaxed)
+        << ", completed=" << poolStats.completedTasks
+        << ", rejectedOverload=" << overloadedConnections.load(std::memory_order_relaxed)
+        << ", failedTasks=" << poolStats.failedTasks
+        << ", cancelledTasks=" << poolStats.cancelledTasks
         << "\n";
     return out.str();
 }
@@ -1513,6 +1661,11 @@ size_t ReverseProxy::getBackendCount() const
 size_t ReverseProxy::getWorkerThreadCount() const
 {
     return workerThreadCount;
+}
+
+size_t ReverseProxy::getMaxQueueSize() const
+{
+    return maxQueueSize;
 }
 
 size_t ReverseProxy::getMaxRetries() const

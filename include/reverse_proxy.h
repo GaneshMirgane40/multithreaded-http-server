@@ -3,8 +3,8 @@
 
 #include "backend_node.h"
 #include "health_monitor.h"
+#include "proxy_thread_pool.h"
 #include "socket_fd.h"
-#include "thread_pool.h"
 
 #include <atomic>
 #include <cstddef>
@@ -19,7 +19,8 @@ public:
     static constexpr int DEFAULT_LISTEN_PORT = 8080;
     static constexpr const char* DEFAULT_BACKEND_HOST = "127.0.0.1";
     static constexpr int DEFAULT_BACKEND_PORT = 9001;
-    static constexpr size_t DEFAULT_WORKER_THREADS = 4;
+    static constexpr size_t DEFAULT_WORKER_THREADS = 8;
+    static constexpr size_t DEFAULT_MAX_QUEUE_SIZE = 256;
     static constexpr size_t DEFAULT_MAX_RETRIES = 2;
 
     static constexpr size_t MAX_HEADER_SIZE = 64 * 1024;                    // 64 KiB
@@ -35,10 +36,11 @@ private:
 
     int listenPort;
     size_t workerThreadCount;
+    size_t maxQueueSize;
     size_t maxRetries;
 
-    // Declare backend pool and round-robin state BEFORE threadPool and
-    // healthMonitor so both background components are stopped and joined
+    // Declare backend pool, round-robin state, and metrics BEFORE threadPool
+    // and healthMonitor so both background components are stopped and joined
     // before these members are destroyed.
     std::vector<std::shared_ptr<BackendNode>> backends;
     mutable std::mutex selectionMutex;
@@ -50,7 +52,11 @@ private:
     mutable std::atomic<uint64_t> successfulFailovers;
     mutable std::atomic<uint64_t> failedFailovers;
 
-    ThreadPool threadPool;
+    // Proxy-wide thread-safe connection/concurrency metrics.
+    mutable std::atomic<uint64_t> acceptedConnections;
+    mutable std::atomic<uint64_t> overloadedConnections;
+
+    ProxyThreadPool threadPool;
     HealthMonitor healthMonitor;
 
     void closeListenSocket();
@@ -100,18 +106,22 @@ private:
         const std::string& message
     );
 
+    static void sendOverloadResponse(int clientFd);
+
 public:
     // Multi-backend constructors for round-robin load balancing.
     ReverseProxy(
         int listenPort,
         std::vector<std::shared_ptr<BackendNode>> backends,
-        size_t workerThreads = DEFAULT_WORKER_THREADS
+        size_t workerThreads = DEFAULT_WORKER_THREADS,
+        size_t maxQueueSize = DEFAULT_MAX_QUEUE_SIZE
     );
 
     ReverseProxy(
         int listenPort,
         std::vector<std::shared_ptr<BackendNode>> backends,
         size_t workerThreads,
+        size_t maxQueueSize,
         HealthMonitor::Options healthOptions,
         size_t maxRetries = DEFAULT_MAX_RETRIES
     );
@@ -121,7 +131,8 @@ public:
         int listenPort,
         std::string backendHost,
         int backendPort,
-        size_t workerThreads = DEFAULT_WORKER_THREADS
+        size_t workerThreads = DEFAULT_WORKER_THREADS,
+        size_t maxQueueSize = DEFAULT_MAX_QUEUE_SIZE
     );
 
     ~ReverseProxy();
@@ -157,12 +168,14 @@ public:
     ) const;
 
     std::string generateBackendsJson() const;
+    std::string generateProxyStatsJson() const;
     std::string generateBackendStatsSummary() const;
     void printBackendStats() const;
 
     int getListenPort() const;
     size_t getBackendCount() const;
     size_t getWorkerThreadCount() const;
+    size_t getMaxQueueSize() const;
     size_t getMaxRetries() const;
 };
 
