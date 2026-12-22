@@ -1,0 +1,80 @@
+{
+  "requests": {
+    "total": 47000,
+    "successful": 47000,
+    "failed": 0,
+    "active": 0,
+    "acceptedConnections": 47003,
+    "rejectedOverload": 0
+  },
+  "cluster": {
+    "totalBackends": 3,
+    "healthyBackends": 3,
+    "unhealthyBackends": 0
+  },
+  "proxy": {
+    "workerThreads": 8,
+    "activeWorkers": 1,
+    "idleWorkers": 7,
+    "queueSize": 0,
+    "queueCapacity": 256,
+    "peakQueueSize": 87,
+    "completedTasks": 47002,
+    "failedTasks": 0,
+    "cancelledTasks": 0
+  },
+  "failover": {
+    "maxRetries": 2,
+    "attempts": 0,
+    "retries": 0,
+    "successful": 0,
+    "failed": 0,
+    "retryExhausted": 0
+  },
+  "performance": {
+    "totalProcessingTimeMs": 35577.37,
+    "averageResponseTimeMs": 0.76,
+    "maxResponseTimeMs": 49.03
+  },
+  "backends": [
+    {
+      "id": "backend-9101",
+      "host": "127.0.0.1",
+      "port": 9101,
+      "status": "HEALTHY",
+      "consecutiveFailures": 0,
+      "consecutiveSuccesses": 23,
+      "lastCheckSucceeded": true,
+      "totalRequests": 15667,
+      "successfulResponses": 15667,
+      "failedRequests": 0,
+      "failedConnections": 0
+    },
+    {
+      "id": "backend-9102",
+      "host": "127.0.0.1",
+      "port": 9102,
+      "status": "HEALTHY",
+      "consecutiveFailures": 0,
+      "consecutiveSuccesses": 23,
+      "lastCheckSucceeded": true,
+      "totalRequests": 15667,
+      "successfulResponses": 15667,
+      "failedRequests": 0,
+      "failedConnections": 0
+    },
+    {
+      "id": "backend-9103",
+      "host": "127.0.0.1",
+      "port": 9103,
+      "status": "HEALTHY",
+      "consecutiveFailures": 0,
+      "consecutiveSuccesses": 23,
+      "lastCheckSucceeded": true,
+      "totalRequests": 15666,
+      "successfulResponses": 15666,
+      "failedRequests": 0,
+      "failedConnections": 0
+    }
+  ]
+}

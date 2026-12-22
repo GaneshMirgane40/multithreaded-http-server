@@ -1,0 +1,17 @@
+Benchmarking 127.0.0.1:9101/node-info (python-http-bench fallback)
+Concurrency Level:      10
+Time taken for tests:   0.0205 seconds
+Complete requests:      100
+Failed requests:        0
+Total transferred:      13700 bytes
+Requests per second:    4876.17 [#/sec] (mean)
+Time per request:       1.495 [ms] (mean)
+Time per request:       0.205 [ms] (mean, across all concurrent requests)
+Transfer rate:          652.38 [Kbytes/sec] received
+Status codes:           {200: 100}
+
+Connection Times (ms)
+              min   mean    p50    p95    p99    max
+Connect:     0.11   0.66   0.55   1.49   1.74   2.39
+Waiting:     0.06   0.43   0.35   0.81   2.02   2.26
+Total:       0.44   1.50   1.34   2.76   3.24   3.36

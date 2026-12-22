@@ -1,0 +1,18 @@
+=== Fault-Injection & Resilience Suite (20261222T071934Z) ===
+[INIT] All 3 backends HEALTHY
+[F1 Failure Detection] backend-9102 marked UNHEALTHY in 826.7 ms (poll=500ms, failureThreshold=2)
+[G1 One Backend Down] codes={200: 90} served_by={9101: 45, 9103: 45}
+[F2/G6 Recovery] backend-9102 recovered -> HEALTHY in 926.2 ms (poll=500ms, recoveryThreshold=2)
+[G2 Pre-Detection Failover] codes={200: 6} delta_attempts=1 delta_retries=1 delta_successful=1
+[G5 All Backends Down] status=503 body='503 Service Unavailable: no healthy backend nodes available'
+[G6 All Backends Recovered] status=200 detect_ms=[1031.3, 1.0, 1.0]
+[I1 Proxy SIGTERM Under Load] exit=0 duration=3.4ms completed_200=30/30
+[I2 Proxy SIGINT Under Load] exit=0 duration=3.7ms completed_200=30/30
+[I3 Backend SIGTERM] exit=0 duration=1.3ms
+[G3 Partial Response GET] status=200 http_status_count=1 body={"port":9202,"method":"GET"} hits={9201: 1, 9202: 1, 9203: 0}
+[G4 Method POST] status=502 http_status_count=1 total_backend_hits=1
+[G4 Method PUT] status=502 http_status_count=1 total_backend_hits=1
+[G4 Method PATCH] status=502 http_status_count=1 total_backend_hits=1
+[G4 Method DELETE] status=502 http_status_count=1 total_backend_hits=1
+[H Queue Saturation] codes={200: 7, 503: 23} peakQueue=5/5 rejected=23 accepted=31 completed=7
+[ALL FAULT TESTS COMPLETE]

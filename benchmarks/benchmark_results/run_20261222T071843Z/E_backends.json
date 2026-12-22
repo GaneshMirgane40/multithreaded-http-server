@@ -1,0 +1,51 @@
+{
+  "failover": {
+    "maxRetries": 2,
+    "failoverAttempts": 0,
+    "successfulFailovers": 0,
+    "failedFailovers": 0,
+    "totalRetries": 0,
+    "retryExhausted": 0
+  },
+  "backends": [
+    {
+      "id": "backend-9101",
+      "host": "127.0.0.1",
+      "port": 9101,
+      "status": "HEALTHY",
+      "consecutiveFailures": 0,
+      "consecutiveSuccesses": 23,
+      "lastCheckSucceeded": true,
+      "totalRequests": 15667,
+      "successfulResponses": 15667,
+      "failedRequests": 0,
+      "failedConnections": 0
+    },
+    {
+      "id": "backend-9102",
+      "host": "127.0.0.1",
+      "port": 9102,
+      "status": "HEALTHY",
+      "consecutiveFailures": 0,
+      "consecutiveSuccesses": 23,
+      "lastCheckSucceeded": true,
+      "totalRequests": 15667,
+      "successfulResponses": 15667,
+      "failedRequests": 0,
+      "failedConnections": 0
+    },
+    {
+      "id": "backend-9103",
+      "host": "127.0.0.1",
+      "port": 9103,
+      "status": "HEALTHY",
+      "consecutiveFailures": 0,
+      "consecutiveSuccesses": 23,
+      "lastCheckSucceeded": true,
+      "totalRequests": 15666,
+      "successfulResponses": 15666,
+      "failedRequests": 0,
+      "failedConnections": 0
+    }
+  ]
+}
