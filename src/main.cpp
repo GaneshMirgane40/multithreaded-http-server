@@ -1,7 +1,7 @@
 #include "config.h"
 #include "server.h"
+#include "signal_utils.h"
 
-#include <csignal>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -9,35 +9,6 @@
 
 namespace
 {
-BasicServer* g_serverPtr = nullptr;
-
-void signalHandler(int)
-{
-    if(g_serverPtr != nullptr)
-    {
-        g_serverPtr->stop();
-    }
-}
-
-void installSignalHandlers()
-{
-    std::signal(SIGPIPE, SIG_IGN);
-
-    struct sigaction sa{};
-    sa.sa_handler = signalHandler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0; // Do not set SA_RESTART so accept() unblocks cleanly
-
-    sigaction(SIGINT, &sa, nullptr);
-    sigaction(SIGTERM, &sa, nullptr);
-}
-
-void restoreSignalHandlers()
-{
-    std::signal(SIGINT, SIG_DFL);
-    std::signal(SIGTERM, SIG_DFL);
-}
-
 std::string resolvePath(
     const char* argv0,
     const std::string& relativeName
@@ -171,6 +142,13 @@ int main(int argc, char* argv[])
 
     try
     {
+        SignalController signals;
+        if(!signals.install())
+        {
+            std::cerr << "Error: failed to install signal handlers.\n";
+            return 1;
+        }
+
         BasicServer server(
             config.getPort(),
             config.getThreads(),
@@ -178,25 +156,17 @@ int main(int argc, char* argv[])
             logFilePath
         );
 
-        g_serverPtr = &server;
-        installSignalHandlers();
-
         if(!server.start())
         {
-            restoreSignalHandlers();
-            g_serverPtr = nullptr;
+            signals.restore();
             return 1;
         }
 
-        server.run();
-
-        restoreSignalHandlers();
-        g_serverPtr = nullptr;
+        server.run(signals.wakeFd());
+        signals.restore();
     }
     catch(const std::exception& e)
     {
-        restoreSignalHandlers();
-        g_serverPtr = nullptr;
         std::cerr << "Fatal error: " << e.what() << "\n";
         return 1;
     }

@@ -3,6 +3,7 @@
 #include "config.h"
 #include "http_request.h"
 #include "logger.h"
+#include "signal_utils.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
+#include <iomanip>
 #include <limits>
 #include <netinet/in.h>
 #include <poll.h>
@@ -343,7 +345,8 @@ ReverseProxy::ReverseProxy(
     size_t workerThreads,
     size_t maxQueueSize,
     HealthMonitor::Options healthOptions,
-    size_t maxRetries
+    size_t maxRetries,
+    std::chrono::milliseconds shutdownGracePeriod
 )
     : listenSocket(-1),
       running(false),
@@ -351,14 +354,14 @@ ReverseProxy::ReverseProxy(
       workerThreadCount(workerThreads),
       maxQueueSize(maxQueueSize),
       maxRetries(maxRetries),
+      shutdownGracePeriod(
+          shutdownGracePeriod.count() > 0
+              ? shutdownGracePeriod
+              : std::chrono::seconds(DEFAULT_SHUTDOWN_TIMEOUT_SEC)
+      ),
       backends(std::move(backendNodes)),
       nextBackendIndex(0),
-      totalRetries(0),
-      failoverAttempts(0),
-      successfulFailovers(0),
-      failedFailovers(0),
-      acceptedConnections(0),
-      overloadedConnections(0),
+      stats(),
       threadPool(workerThreads, maxQueueSize, ProxyThreadPool::ShutdownPolicy::Drain),
       healthMonitor(backends, healthOptions)
 {
@@ -409,7 +412,7 @@ ReverseProxy::~ReverseProxy()
 {
     stop();
     healthMonitor.stop();
-    threadPool.shutdown();
+    threadPool.shutdownWithTimeout(shutdownGracePeriod);
     closeListenSocket();
 }
 
@@ -531,13 +534,14 @@ bool ReverseProxy::start()
     }
 
     Logger::logConsole(
-        "Reverse proxy listening on port "
+        "Reverse proxy started on port "
         + std::to_string(listenPort)
-        + " with " + std::to_string(workerThreadCount) + " worker threads"
+        + " (workers=" + std::to_string(workerThreadCount)
         + ", maxQueueSize=" + std::to_string(maxQueueSize)
         + ", maxRetries=" + std::to_string(maxRetries)
-        + " -> backends [" + backendList.str() + "]"
+        + ", shutdownGraceMs=" + std::to_string(shutdownGracePeriod.count()) + ")"
     );
+    Logger::logConsole("Registered backends: [" + backendList.str() + "]");
 
     healthMonitor.start();
 
@@ -555,16 +559,72 @@ void ReverseProxy::stop()
     }
 }
 
-void ReverseProxy::run()
+void ReverseProxy::run(int wakeFd)
 {
     Logger::logConsole("Waiting for client connections...");
 
     while(running.load(std::memory_order_acquire))
     {
+        if(SignalController::isShutdownRequested())
+        {
+            Logger::logConsole(
+                std::string("Shutdown signal (")
+                + SignalController::signalName(SignalController::lastSignal())
+                + ") received."
+            );
+            running.store(false, std::memory_order_release);
+            break;
+        }
+
         int fd = listenSocket.load(std::memory_order_acquire);
         if(fd < 0)
         {
             break;
+        }
+
+        pollfd pfds[2]{};
+        nfds_t nfds = 1;
+        pfds[0].fd = fd;
+        pfds[0].events = POLLIN;
+        if(wakeFd >= 0)
+        {
+            pfds[1].fd = wakeFd;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
+
+        int pollRc = ::poll(pfds, nfds, -1);
+        if(pollRc < 0)
+        {
+            if(errno == EINTR)
+            {
+                continue;
+            }
+            Logger::logError(
+                std::string("Proxy poll failed: ") + std::strerror(errno)
+            );
+            continue;
+        }
+
+        if((nfds == 2 && (pfds[1].revents & POLLIN))
+           || SignalController::isShutdownRequested())
+        {
+            Logger::logConsole(
+                std::string("Shutdown signal (")
+                + SignalController::signalName(SignalController::lastSignal())
+                + ") received."
+            );
+            running.store(false, std::memory_order_release);
+            break;
+        }
+
+        if(!(pfds[0].revents & POLLIN))
+        {
+            if(pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+            {
+                break;
+            }
+            continue;
         }
 
         sockaddr_in clientAddr{};
@@ -578,12 +638,13 @@ void ReverseProxy::run()
 
         if(rawClientFd < 0)
         {
-            if(!running.load(std::memory_order_acquire))
+            if(!running.load(std::memory_order_acquire)
+               || SignalController::isShutdownRequested())
             {
                 break;
             }
 
-            if(errno == EINTR)
+            if(errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
             {
                 continue;
             }
@@ -597,7 +658,7 @@ void ReverseProxy::run()
         // Transfer ownership to a shared RAII SocketFd so the descriptor is
         // guaranteed to close on every path (accepted, rejected, cancelled, or error).
         auto clientSocketPtr = std::make_shared<SocketFd>(rawClientFd);
-        acceptedConnections.fetch_add(1, std::memory_order_relaxed);
+        stats.recordAcceptedConnection();
         std::string clientLabel = formatClientAddress(clientAddr);
 
         ProxyThreadPool::EnqueueResult enqueueResult =
@@ -628,8 +689,7 @@ void ReverseProxy::run()
 
         if(enqueueResult == ProxyThreadPool::EnqueueResult::QueueFull)
         {
-            uint64_t rejectedCount =
-                overloadedConnections.fetch_add(1, std::memory_order_relaxed) + 1;
+            uint64_t rejectedCount = stats.recordRejectedOverload();
 
             // Log occasionally to avoid flooding under heavy overload while keeping visibility.
             if(rejectedCount == 1 || rejectedCount % 50 == 0)
@@ -654,17 +714,39 @@ void ReverseProxy::run()
         }
     }
 
-    // Documented shutdown order:
-    //   1. Stop accepting new client connections (closeListenSocket)
+    // Documented graceful shutdown sequence:
+    //   1. Stop accepting new connections (closeListenSocket)
     //   2. Stop and join background health-monitoring thread
-    //   3. Shut down and join proxy worker pool (draining accepted queued tasks)
-    //   4. Print final summary; backend registry & metrics destroy afterwards
+    //   3. Drain proxy worker pool within shutdownGracePeriod and join all workers
+    //   4. Print final summary; ProxyStats and BackendNode registry outlive workers
     closeListenSocket();
+    Logger::logConsole("Accept loop stopped.");
+
     healthMonitor.stop();
-    threadPool.shutdown();
+
+    ProxyThreadPool::Stats preDrain = threadPool.getStats();
+    uint64_t activeAtShutdown = stats.getActiveRequests();
+    Logger::logConsole(
+        "Draining worker pool (activeRequests="
+        + std::to_string(activeAtShutdown)
+        + ", activeWorkers=" + std::to_string(preDrain.activeWorkers)
+        + ", pendingQueue=" + std::to_string(preDrain.pendingTasks)
+        + ", gracePeriodMs=" + std::to_string(shutdownGracePeriod.count()) + ")."
+    );
+
+    bool drainedCleanly = threadPool.shutdownWithTimeout(shutdownGracePeriod);
+    if(drainedCleanly)
+    {
+        Logger::logConsole("Worker-pool draining completed within grace period.");
+    }
+    else
+    {
+        Logger::logError("Grace period expired during worker-pool draining.");
+    }
+
     printBackendStats();
     Logger::logConsole(
-        "Reverse proxy on port " + std::to_string(listenPort) + " stopped cleanly."
+        "Reverse proxy on port " + std::to_string(listenPort) + " shutdown complete."
     );
 }
 
@@ -1291,6 +1373,89 @@ void ReverseProxy::handleClient(
         return;
     }
 
+    // Proxy-local HTML monitoring dashboard (never forwarded upstream).
+    if(path == "/stats")
+    {
+        if(method != "GET" && method != "HEAD")
+        {
+            const std::string body = "405 Method Not Allowed\n";
+            std::string response =
+                "HTTP/1.1 405 Method Not Allowed\r\n"
+                "Content-Type: text/plain\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                "Allow: GET, HEAD\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                + body;
+            SocketUtils::sendAll(clientFd.get(), response.data(), response.size());
+            clientFd.shutdownBoth();
+            return;
+        }
+
+        std::string body = generateStatsHtml();
+        std::string response =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "Connection: close\r\n"
+            "\r\n";
+        if(method == "GET")
+        {
+            response += body;
+        }
+
+        SocketUtils::sendAll(clientFd.get(), response.data(), response.size());
+        clientFd.shutdownBoth();
+        return;
+    }
+
+    // Proxy-local machine-readable JSON cluster metrics (never forwarded upstream).
+    if(path == "/api/stats")
+    {
+        if(method != "GET" && method != "HEAD")
+        {
+            const std::string body = "405 Method Not Allowed\n";
+            std::string response =
+                "HTTP/1.1 405 Method Not Allowed\r\n"
+                "Content-Type: text/plain\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                "Allow: GET, HEAD\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                + body;
+            SocketUtils::sendAll(clientFd.get(), response.data(), response.size());
+            clientFd.shutdownBoth();
+            return;
+        }
+
+        std::string body = generateStatsJson();
+        std::string response =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "Connection: close\r\n"
+            "\r\n";
+        if(method == "GET")
+        {
+            response += body;
+        }
+
+        SocketUtils::sendAll(clientFd.get(), response.data(), response.size());
+        clientFd.shutdownBoth();
+        return;
+    }
+
+    // Logical proxied client request (counted once regardless of retries).
+    stats.recordIncomingRequest();
+    ProxyStats::ActiveRequestGuard activeRequestGuard(stats);
+
+    auto elapsedMsNow = [&startTime]() -> double
+    {
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - startTime
+        ).count();
+    };
+
     const bool retryable = isRetryableMethod(method);
     const size_t maxAttempts = std::min(backends.size(), size_t{1} + maxRetries);
 
@@ -1300,6 +1465,7 @@ void ReverseProxy::handleClient(
     std::shared_ptr<BackendNode> backend = selectNextBackend(attemptedIds);
     if(!backend)
     {
+        stats.recordRequestFailure(elapsedMsNow());
         Logger::logError(
             "No healthy backend nodes available for " + method + " " + path
         );
@@ -1314,6 +1480,7 @@ void ReverseProxy::handleClient(
     }
 
     bool triggeredFailover = false;
+    bool retryLimitExhausted = false;
     bool lastFailureWasTimeout = false;
     bool committedToClient = false;
     size_t attempt = 0;
@@ -1401,13 +1568,13 @@ void ReverseProxy::handleClient(
 
         if(attemptSucceeded)
         {
-            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - startTime
-            ).count();
+            double elapsedMs = elapsedMsNow();
+            backend->recordSuccess();
+            stats.recordRequestSuccess(elapsedMs);
 
             if(triggeredFailover)
             {
-                successfulFailovers.fetch_add(1, std::memory_order_relaxed);
+                stats.recordSuccessfulFailover();
                 Logger::logConsole(
                     "Request successfully recovered through backend "
                     + std::to_string(backend->port) + "."
@@ -1418,7 +1585,7 @@ void ReverseProxy::handleClient(
                 "Forwarded " + std::to_string(bytesForwarded)
                 + " bytes from backend " + backendLabel
                 + " for " + method + " " + path
-                + " in " + std::to_string(elapsedMs) + " ms"
+                + " in " + std::to_string(static_cast<long long>(elapsedMs)) + " ms"
             );
 
             clientFd.shutdownBoth();
@@ -1428,6 +1595,7 @@ void ReverseProxy::handleClient(
         // If writing to the client socket failed, do not blame/mark the backend or retry.
         if(clientWriteFailed)
         {
+            stats.recordRequestFailure(elapsedMsNow());
             Logger::logError(
                 "Client write failed for " + method + " " + path
                 + " from " + clientLabel + ": " + failureDetail
@@ -1443,6 +1611,7 @@ void ReverseProxy::handleClient(
         // a second HTTP response.
         if(committedToClient)
         {
+            stats.recordRequestFailure(elapsedMsNow());
             Logger::logError(
                 "Response forwarding interrupted from backend " + backendLabel
                 + " after " + std::to_string(bytesForwarded)
@@ -1465,6 +1634,7 @@ void ReverseProxy::handleClient(
 
         if(attempt + 1 >= maxAttempts)
         {
+            retryLimitExhausted = true;
             Logger::logError(
                 "Backend " + std::to_string(backend->port)
                 + " " + failureStage + " (" + failureDetail + "). "
@@ -1477,6 +1647,7 @@ void ReverseProxy::handleClient(
         std::shared_ptr<BackendNode> nextBackend = selectNextBackend(attemptedIds);
         if(!nextBackend)
         {
+            retryLimitExhausted = true;
             Logger::logError(
                 "Backend " + std::to_string(backend->port)
                 + " " + failureStage + " (" + failureDetail + "). "
@@ -1488,9 +1659,9 @@ void ReverseProxy::handleClient(
         if(!triggeredFailover)
         {
             triggeredFailover = true;
-            failoverAttempts.fetch_add(1, std::memory_order_relaxed);
+            stats.recordFailoverAttempt();
         }
-        totalRetries.fetch_add(1, std::memory_order_relaxed);
+        stats.recordRetry();
 
         Logger::logError(
             "Backend " + std::to_string(backend->port)
@@ -1504,10 +1675,15 @@ void ReverseProxy::handleClient(
         ++attempt;
     }
 
+    if(retryLimitExhausted)
+    {
+        stats.recordRetryExhausted();
+    }
     if(triggeredFailover)
     {
-        failedFailovers.fetch_add(1, std::memory_order_relaxed);
+        stats.recordFailedFailover();
     }
+    stats.recordRequestFailure(elapsedMsNow());
 
     if(lastFailureWasTimeout)
     {
@@ -1531,16 +1707,192 @@ void ReverseProxy::handleClient(
     clientFd.shutdownBoth();
 }
 
+std::string ReverseProxy::generateStatsHtml() const
+{
+    ProxyStats::Snapshot s = stats.getSnapshot();
+    ProxyThreadPool::Stats p = threadPool.getStats();
+
+    size_t healthyCount = 0;
+    size_t unhealthyCount = 0;
+    std::ostringstream rows;
+
+    for(const auto& node : backends)
+    {
+        auto snap = node->getHealthSnapshot();
+        bool isHealthy = (snap.status == HealthStatus::HEALTHY);
+        if(isHealthy) ++healthyCount;
+        else ++unhealthyCount;
+
+        const char* statusClass = isHealthy ? "badge-ok" : "badge-down";
+        const char* statusLabel = BackendNode::statusToString(snap.status);
+
+        rows << "<tr>"
+             << "<td>" << node->nodeName() << "</td>"
+             << "<td>" << node->host << "</td>"
+             << "<td>" << node->port << "</td>"
+             << "<td><span class=\"badge " << statusClass << "\">" << statusLabel << "</span></td>"
+             << "<td>" << node->getTotalRequests() << "</td>"
+             << "<td>" << node->getSuccessfulResponses() << "</td>"
+             << "<td>" << node->getFailedRequests() << "</td>"
+             << "<td>" << node->getFailedConnections() << "</td>"
+             << "<td>" << snap.consecutiveFailures << "</td>"
+             << "<td>" << snap.consecutiveSuccesses << "</td>"
+             << "</tr>\n";
+    }
+
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2);
+    out << "<!DOCTYPE html>\n"
+        << "<html lang=\"en\">\n<head>\n"
+        << "<meta charset=\"utf-8\">\n"
+        << "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        << "<meta http-equiv=\"refresh\" content=\"2\">\n"
+        << "<title>Cluster Observability Dashboard</title>\n"
+        << "<style>\n"
+        << "body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:24px;background:#0f172a;color:#e2e8f0;}\n"
+        << "h1{margin:0 0 4px;font-size:1.6rem;} h2{margin:24px 0 12px;font-size:1.15rem;color:#cbd5e1;}\n"
+        << ".sub{color:#94a3b8;font-size:.9rem;margin-bottom:20px;}\n"
+        << ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px;}\n"
+        << ".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:14px 16px;}\n"
+        << ".label{font-size:.78rem;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em;}\n"
+        << ".value{font-size:1.55rem;font-weight:700;margin-top:4px;}\n"
+        << ".ok{color:#4ade80;} .bad{color:#f87171;} .warn{color:#fbbf24;}\n"
+        << ".table-wrap{overflow-x:auto;background:#1e293b;border:1px solid #334155;border-radius:10px;}\n"
+        << "table{width:100%;border-collapse:collapse;font-size:.92rem;}\n"
+        << "th,td{padding:10px 12px;text-align:left;border-bottom:1px solid #334155;white-space:nowrap;}\n"
+        << "th{background:#0f172a;color:#94a3b8;font-weight:600;}\n"
+        << "tr:last-child td{border-bottom:none;}\n"
+        << ".badge{padding:3px 9px;border-radius:999px;font-size:.78rem;font-weight:700;}\n"
+        << ".badge-ok{background:#14532d;color:#86efac;} .badge-down{background:#7f1d1d;color:#fca5a5;}\n"
+        << "a{color:#60a5fa;text-decoration:none;} a:hover{text-decoration:underline;}\n"
+        << "</style>\n</head>\n<body>\n"
+        << "<h1>Load Balancer Cluster Dashboard</h1>\n"
+        << "<div class=\"sub\">Listening on port " << listenPort
+        << " &middot; Auto-refresh every 2s &middot; "
+        << "<a href=\"/api/stats\">/api/stats</a> &middot; "
+        << "<a href=\"/backends\">/backends</a> &middot; "
+        << "<a href=\"/proxy-stats\">/proxy-stats</a></div>\n"
+        << "<h2>Cluster Overview</h2>\n<div class=\"grid\">\n"
+        << "<div class=\"card\"><div class=\"label\">Total Requests</div><div class=\"value\">" << s.totalRequests << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Successful</div><div class=\"value ok\">" << s.successfulRequests << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Failed</div><div class=\"value " << (s.failedRequests > 0 ? "bad" : "") << "\">" << s.failedRequests << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Active Requests</div><div class=\"value\">" << s.activeRequests << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Total Backends</div><div class=\"value\">" << backends.size() << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Healthy Backends</div><div class=\"value ok\">" << healthyCount << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Unhealthy Backends</div><div class=\"value " << (unhealthyCount > 0 ? "bad" : "") << "\">" << unhealthyCount << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Accepted Conns</div><div class=\"value\">" << s.acceptedConnections << "</div></div>\n"
+        << "</div>\n"
+        << "<h2>Backend Nodes</h2>\n<div class=\"table-wrap\"><table>\n"
+        << "<thead><tr><th>ID</th><th>Host</th><th>Port</th><th>Status</th><th>Assigned</th><th>Succeeded</th><th>Failed</th><th>Conn Fails</th><th>Consec Fails</th><th>Consec OK</th></tr></thead>\n"
+        << "<tbody>\n" << rows.str() << "</tbody></table></div>\n"
+        << "<h2>Proxy Performance &amp; Failover</h2>\n<div class=\"grid\">\n"
+        << "<div class=\"card\"><div class=\"label\">Workers</div><div class=\"value\">" << p.workerCount << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Active / Idle</div><div class=\"value\">" << p.activeWorkers << " / " << p.idleWorkers << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Queue / Capacity</div><div class=\"value\">" << p.pendingTasks << " / " << p.maxQueueSize << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Peak Queue</div><div class=\"value\">" << p.peakQueueSize << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Rejected (503)</div><div class=\"value " << (s.rejectedOverload > 0 ? "warn" : "") << "\">" << s.rejectedOverload << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Retries</div><div class=\"value\">" << s.totalRetries << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Failovers OK / Fail</div><div class=\"value\">" << s.successfulFailovers << " / " << s.failedFailovers << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Retry Exhausted</div><div class=\"value\">" << s.retryExhausted << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Avg Latency (ms)</div><div class=\"value\">" << s.averageResponseTimeMs << "</div></div>\n"
+        << "<div class=\"card\"><div class=\"label\">Max Latency (ms)</div><div class=\"value\">" << s.maxResponseTimeMs << "</div></div>\n"
+        << "</div>\n</body>\n</html>\n";
+    return out.str();
+}
+
+std::string ReverseProxy::generateStatsJson() const
+{
+    ProxyStats::Snapshot s = stats.getSnapshot();
+    ProxyThreadPool::Stats p = threadPool.getStats();
+
+    size_t healthyCount = 0;
+    size_t unhealthyCount = 0;
+
+    std::ostringstream backendJson;
+    backendJson << "[\n";
+    for(size_t i = 0; i < backends.size(); ++i)
+    {
+        const auto& node = backends[i];
+        auto snap = node->getHealthSnapshot();
+        if(snap.status == HealthStatus::HEALTHY) ++healthyCount;
+        else ++unhealthyCount;
+
+        backendJson
+            << "    {\n"
+            << "      \"id\": \"" << node->nodeName() << "\",\n"
+            << "      \"host\": \"" << node->host << "\",\n"
+            << "      \"port\": " << node->port << ",\n"
+            << "      \"status\": \"" << BackendNode::statusToString(snap.status) << "\",\n"
+            << "      \"consecutiveFailures\": " << snap.consecutiveFailures << ",\n"
+            << "      \"consecutiveSuccesses\": " << snap.consecutiveSuccesses << ",\n"
+            << "      \"lastCheckSucceeded\": " << (snap.lastCheckSucceeded ? "true" : "false") << ",\n"
+            << "      \"totalRequests\": " << node->getTotalRequests() << ",\n"
+            << "      \"successfulResponses\": " << node->getSuccessfulResponses() << ",\n"
+            << "      \"failedRequests\": " << node->getFailedRequests() << ",\n"
+            << "      \"failedConnections\": " << node->getFailedConnections() << "\n"
+            << "    }";
+        if(i + 1 < backends.size()) backendJson << ",";
+        backendJson << "\n";
+    }
+    backendJson << "  ]";
+
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2);
+    out << "{\n"
+        << "  \"requests\": {\n"
+        << "    \"total\": " << s.totalRequests << ",\n"
+        << "    \"successful\": " << s.successfulRequests << ",\n"
+        << "    \"failed\": " << s.failedRequests << ",\n"
+        << "    \"active\": " << s.activeRequests << ",\n"
+        << "    \"acceptedConnections\": " << s.acceptedConnections << ",\n"
+        << "    \"rejectedOverload\": " << s.rejectedOverload << "\n"
+        << "  },\n"
+        << "  \"cluster\": {\n"
+        << "    \"totalBackends\": " << backends.size() << ",\n"
+        << "    \"healthyBackends\": " << healthyCount << ",\n"
+        << "    \"unhealthyBackends\": " << unhealthyCount << "\n"
+        << "  },\n"
+        << "  \"proxy\": {\n"
+        << "    \"workerThreads\": " << p.workerCount << ",\n"
+        << "    \"activeWorkers\": " << p.activeWorkers << ",\n"
+        << "    \"idleWorkers\": " << p.idleWorkers << ",\n"
+        << "    \"queueSize\": " << p.pendingTasks << ",\n"
+        << "    \"queueCapacity\": " << p.maxQueueSize << ",\n"
+        << "    \"peakQueueSize\": " << p.peakQueueSize << ",\n"
+        << "    \"completedTasks\": " << p.completedTasks << ",\n"
+        << "    \"failedTasks\": " << p.failedTasks << ",\n"
+        << "    \"cancelledTasks\": " << p.cancelledTasks << "\n"
+        << "  },\n"
+        << "  \"failover\": {\n"
+        << "    \"maxRetries\": " << maxRetries << ",\n"
+        << "    \"attempts\": " << s.failoverAttempts << ",\n"
+        << "    \"retries\": " << s.totalRetries << ",\n"
+        << "    \"successful\": " << s.successfulFailovers << ",\n"
+        << "    \"failed\": " << s.failedFailovers << ",\n"
+        << "    \"retryExhausted\": " << s.retryExhausted << "\n"
+        << "  },\n"
+        << "  \"performance\": {\n"
+        << "    \"totalProcessingTimeMs\": " << s.totalProcessingTimeMs << ",\n"
+        << "    \"averageResponseTimeMs\": " << s.averageResponseTimeMs << ",\n"
+        << "    \"maxResponseTimeMs\": " << s.maxResponseTimeMs << "\n"
+        << "  },\n"
+        << "  \"backends\": " << backendJson.str() << "\n"
+        << "}";
+    return out.str();
+}
+
 std::string ReverseProxy::generateBackendsJson() const
 {
+    ProxyStats::Snapshot s = stats.getSnapshot();
     std::ostringstream out;
     out << "{\n"
         << "  \"failover\": {\n"
         << "    \"maxRetries\": " << maxRetries << ",\n"
-        << "    \"failoverAttempts\": " << failoverAttempts.load(std::memory_order_relaxed) << ",\n"
-        << "    \"successfulFailovers\": " << successfulFailovers.load(std::memory_order_relaxed) << ",\n"
-        << "    \"failedFailovers\": " << failedFailovers.load(std::memory_order_relaxed) << ",\n"
-        << "    \"totalRetries\": " << totalRetries.load(std::memory_order_relaxed) << "\n"
+        << "    \"failoverAttempts\": " << s.failoverAttempts << ",\n"
+        << "    \"successfulFailovers\": " << s.successfulFailovers << ",\n"
+        << "    \"failedFailovers\": " << s.failedFailovers << ",\n"
+        << "    \"totalRetries\": " << s.totalRetries << ",\n"
+        << "    \"retryExhausted\": " << s.retryExhausted << "\n"
         << "  },\n"
         << "  \"backends\": [\n";
 
@@ -1558,6 +1910,7 @@ std::string ReverseProxy::generateBackendsJson() const
             << "      \"consecutiveSuccesses\": " << snap.consecutiveSuccesses << ",\n"
             << "      \"lastCheckSucceeded\": " << (snap.lastCheckSucceeded ? "true" : "false") << ",\n"
             << "      \"totalRequests\": " << node->getTotalRequests() << ",\n"
+            << "      \"successfulResponses\": " << node->getSuccessfulResponses() << ",\n"
             << "      \"failedRequests\": " << node->getFailedRequests() << ",\n"
             << "      \"failedConnections\": " << node->getFailedConnections() << "\n"
             << "    }";
@@ -1575,13 +1928,15 @@ std::string ReverseProxy::generateBackendsJson() const
 
 std::string ReverseProxy::generateProxyStatsJson() const
 {
+    ProxyStats::Snapshot s = stats.getSnapshot();
     ProxyThreadPool::Stats poolStats = threadPool.getStats();
 
     std::ostringstream out;
     out << "{\n"
         << "  \"workers\": {\n"
         << "    \"configured\": " << poolStats.workerCount << ",\n"
-        << "    \"active\": " << poolStats.activeWorkers << "\n"
+        << "    \"active\": " << poolStats.activeWorkers << ",\n"
+        << "    \"idle\": " << poolStats.idleWorkers << "\n"
         << "  },\n"
         << "  \"queue\": {\n"
         << "    \"pending\": " << poolStats.pendingTasks << ",\n"
@@ -1589,18 +1944,19 @@ std::string ReverseProxy::generateProxyStatsJson() const
         << "    \"peak\": " << poolStats.peakQueueSize << "\n"
         << "  },\n"
         << "  \"connections\": {\n"
-        << "    \"accepted\": " << acceptedConnections.load(std::memory_order_relaxed) << ",\n"
+        << "    \"accepted\": " << s.acceptedConnections << ",\n"
         << "    \"completed\": " << poolStats.completedTasks << ",\n"
-        << "    \"rejectedOverload\": " << overloadedConnections.load(std::memory_order_relaxed) << ",\n"
+        << "    \"rejectedOverload\": " << s.rejectedOverload << ",\n"
         << "    \"failedTasks\": " << poolStats.failedTasks << ",\n"
         << "    \"cancelledTasks\": " << poolStats.cancelledTasks << "\n"
         << "  },\n"
         << "  \"failover\": {\n"
         << "    \"maxRetries\": " << maxRetries << ",\n"
-        << "    \"failoverAttempts\": " << failoverAttempts.load(std::memory_order_relaxed) << ",\n"
-        << "    \"successfulFailovers\": " << successfulFailovers.load(std::memory_order_relaxed) << ",\n"
-        << "    \"failedFailovers\": " << failedFailovers.load(std::memory_order_relaxed) << ",\n"
-        << "    \"totalRetries\": " << totalRetries.load(std::memory_order_relaxed) << "\n"
+        << "    \"failoverAttempts\": " << s.failoverAttempts << ",\n"
+        << "    \"successfulFailovers\": " << s.successfulFailovers << ",\n"
+        << "    \"failedFailovers\": " << s.failedFailovers << ",\n"
+        << "    \"totalRetries\": " << s.totalRetries << ",\n"
+        << "    \"retryExhausted\": " << s.retryExhausted << "\n"
         << "  }\n"
         << "}";
     return out.str();
@@ -1608,30 +1964,42 @@ std::string ReverseProxy::generateProxyStatsJson() const
 
 std::string ReverseProxy::generateBackendStatsSummary() const
 {
+    ProxyStats::Snapshot s = stats.getSnapshot();
     ProxyThreadPool::Stats poolStats = threadPool.getStats();
     std::ostringstream out;
+    out << std::fixed << std::setprecision(2);
     out << "Backend distribution summary:\n";
     for(const auto& node : backends)
     {
         out << "  Backend #" << node->id
             << " (" << node->address() << ")"
-            << " handled " << node->getTotalRequests() << " requests"
-            << " (" << node->getFailedRequests() << " failed, "
-            << node->getFailedConnections() << " connect failures)\n";
+            << " assigned=" << node->getTotalRequests()
+            << ", succeeded=" << node->getSuccessfulResponses()
+            << ", failed=" << node->getFailedRequests()
+            << ", connectFailures=" << node->getFailedConnections()
+            << "\n";
     }
+    out << "Request summary: "
+        << "total=" << s.totalRequests
+        << ", successful=" << s.successfulRequests
+        << ", failed=" << s.failedRequests
+        << ", avgMs=" << s.averageResponseTimeMs
+        << ", maxMs=" << s.maxResponseTimeMs
+        << "\n";
     out << "Failover summary: "
-        << "failoverAttempts=" << failoverAttempts.load(std::memory_order_relaxed)
-        << ", successfulFailovers=" << successfulFailovers.load(std::memory_order_relaxed)
-        << ", failedFailovers=" << failedFailovers.load(std::memory_order_relaxed)
-        << ", totalRetries=" << totalRetries.load(std::memory_order_relaxed)
+        << "failoverAttempts=" << s.failoverAttempts
+        << ", successfulFailovers=" << s.successfulFailovers
+        << ", failedFailovers=" << s.failedFailovers
+        << ", totalRetries=" << s.totalRetries
+        << ", retryExhausted=" << s.retryExhausted
         << "\n";
     out << "Concurrency summary: "
         << "workers=" << poolStats.workerCount
         << ", queueCapacity=" << poolStats.maxQueueSize
         << ", peakQueue=" << poolStats.peakQueueSize
-        << ", accepted=" << acceptedConnections.load(std::memory_order_relaxed)
+        << ", accepted=" << s.acceptedConnections
         << ", completed=" << poolStats.completedTasks
-        << ", rejectedOverload=" << overloadedConnections.load(std::memory_order_relaxed)
+        << ", rejectedOverload=" << s.rejectedOverload
         << ", failedTasks=" << poolStats.failedTasks
         << ", cancelledTasks=" << poolStats.cancelledTasks
         << "\n";
@@ -1671,4 +2039,9 @@ size_t ReverseProxy::getMaxQueueSize() const
 size_t ReverseProxy::getMaxRetries() const
 {
     return maxRetries;
+}
+
+std::chrono::milliseconds ReverseProxy::getShutdownGracePeriod() const
+{
+    return shutdownGracePeriod;
 }

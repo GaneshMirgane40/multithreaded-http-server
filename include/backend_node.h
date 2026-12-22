@@ -57,6 +57,7 @@ struct BackendNode
 
     // Thread-safe per-backend observability counters.
     std::atomic<uint64_t> totalRequests;
+    std::atomic<uint64_t> successfulResponses;
     std::atomic<uint64_t> failedRequests;
     std::atomic<uint64_t> failedConnections;
 
@@ -71,6 +72,7 @@ struct BackendNode
           hasLastSuccess(false),
           lastSuccessTime(),
           totalRequests(0),
+          successfulResponses(0),
           failedRequests(0),
           failedConnections(0)
     {
@@ -205,6 +207,11 @@ struct BackendNode
         return totalRequests.fetch_add(1, std::memory_order_relaxed) + 1;
     }
 
+    void recordSuccess()
+    {
+        successfulResponses.fetch_add(1, std::memory_order_relaxed);
+    }
+
     void recordFailure()
     {
         failedRequests.fetch_add(1, std::memory_order_relaxed);
@@ -219,6 +226,11 @@ struct BackendNode
     uint64_t getTotalRequests() const
     {
         return totalRequests.load(std::memory_order_relaxed);
+    }
+
+    uint64_t getSuccessfulResponses() const
+    {
+        return successfulResponses.load(std::memory_order_relaxed);
     }
 
     uint64_t getFailedRequests() const

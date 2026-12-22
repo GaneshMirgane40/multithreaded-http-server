@@ -40,6 +40,7 @@ ProxyThreadPool::ProxyThreadPool(
       shutdownPolicy(shutdownPolicy),
       stop(false),
       shutdownRequested(false),
+      finishedWorkers(0),
       peakQueueSize(0),
       activeWorkers(0),
       completedTasks(0),
@@ -100,6 +101,8 @@ void ProxyThreadPool::workerLoop(size_t workerId)
 
             if(stop && tasks.empty())
             {
+                ++finishedWorkers;
+                finishedCv.notify_all();
                 return;
             }
 
@@ -162,6 +165,11 @@ ProxyThreadPool::EnqueueResult ProxyThreadPool::tryEnqueue(std::function<void()>
 
 void ProxyThreadPool::shutdown()
 {
+    shutdownWithTimeout(std::chrono::milliseconds(10000));
+}
+
+bool ProxyThreadPool::shutdownWithTimeout(std::chrono::milliseconds gracePeriod)
+{
     std::vector<std::function<void()>> droppedTasks;
     bool logShutdown = false;
 
@@ -195,6 +203,46 @@ void ProxyThreadPool::shutdown()
     // SocketFd handles close immediately without holding locks.
     droppedTasks.clear();
 
+    bool drainedInTime = true;
+
+    if(gracePeriod.count() > 0)
+    {
+        auto deadline = std::chrono::steady_clock::now() + gracePeriod;
+        std::unique_lock<std::mutex> lock(queueMutex);
+        drainedInTime = finishedCv.wait_until(
+            lock,
+            deadline,
+            [this]()
+            {
+                return finishedWorkers == workers.size();
+            }
+        );
+
+        if(!drainedInTime && !tasks.empty())
+        {
+            droppedTasks.reserve(tasks.size());
+            while(!tasks.empty())
+            {
+                droppedTasks.push_back(std::move(tasks.front()));
+                tasks.pop();
+            }
+            cancelledTasks.fetch_add(
+                static_cast<uint64_t>(droppedTasks.size()),
+                std::memory_order_relaxed
+            );
+        }
+    }
+
+    // Release any tasks cancelled after grace-period expiration outside lock.
+    droppedTasks.clear();
+
+    if(!drainedInTime)
+    {
+        condition.notify_all();
+    }
+
+    // Always join every worker before returning so no thread can ever access
+    // destroyed proxy objects or remain running past shutdown.
     for(auto& worker : workers)
     {
         if(worker.joinable())
@@ -205,6 +253,15 @@ void ProxyThreadPool::shutdown()
 
     if(logShutdown)
     {
+        if(!drainedInTime)
+        {
+            Logger::logError(
+                "ProxyThreadPool grace period ("
+                + std::to_string(gracePeriod.count())
+                + "ms) expired; remaining queued tasks cancelled and in-flight workers joined."
+            );
+        }
+
         Logger::logConsole(
             "ProxyThreadPool stopped (completed="
             + std::to_string(completedTasks.load(std::memory_order_relaxed))
@@ -214,6 +271,8 @@ void ProxyThreadPool::shutdown()
             + ")."
         );
     }
+
+    return drainedInTime;
 }
 
 ProxyThreadPool::Stats ProxyThreadPool::getStats() const
@@ -226,9 +285,14 @@ ProxyThreadPool::Stats ProxyThreadPool::getStats() const
         peak = peakQueueSize;
     }
 
+    size_t active = activeWorkers.load(std::memory_order_relaxed);
+    size_t configured = workers.size();
+    size_t idle = (configured >= active) ? (configured - active) : 0;
+
     return Stats{
-        workers.size(),
-        activeWorkers.load(std::memory_order_relaxed),
+        configured,
+        active,
+        idle,
         pending,
         maxQueueSize,
         peak,

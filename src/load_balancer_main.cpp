@@ -1,8 +1,8 @@
 #include "backend_node.h"
 #include "config.h"
 #include "reverse_proxy.h"
+#include "signal_utils.h"
 
-#include <csignal>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -11,35 +11,6 @@
 
 namespace
 {
-ReverseProxy* g_proxyPtr = nullptr;
-
-void signalHandler(int)
-{
-    if(g_proxyPtr != nullptr)
-    {
-        g_proxyPtr->stop();
-    }
-}
-
-void installSignalHandlers()
-{
-    std::signal(SIGPIPE, SIG_IGN);
-
-    struct sigaction sa{};
-    sa.sa_handler = signalHandler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0; // Do not set SA_RESTART so accept() unblocks cleanly
-
-    sigaction(SIGINT, &sa, nullptr);
-    sigaction(SIGTERM, &sa, nullptr);
-}
-
-void restoreSignalHandlers()
-{
-    std::signal(SIGINT, SIG_DFL);
-    std::signal(SIGTERM, SIG_DFL);
-}
-
 void printUsage(const char* programName)
 {
     std::cerr
@@ -210,6 +181,13 @@ int main(int argc, char* argv[])
 
     try
     {
+        SignalController signals;
+        if(!signals.install())
+        {
+            std::cerr << "Error: failed to install signal handlers.\n";
+            return 1;
+        }
+
         ReverseProxy proxy(
             listenPort,
             std::move(backends),
@@ -217,25 +195,17 @@ int main(int argc, char* argv[])
             maxQueueSize
         );
 
-        g_proxyPtr = &proxy;
-        installSignalHandlers();
-
         if(!proxy.start())
         {
-            restoreSignalHandlers();
-            g_proxyPtr = nullptr;
+            signals.restore();
             return 1;
         }
 
-        proxy.run();
-
-        restoreSignalHandlers();
-        g_proxyPtr = nullptr;
+        proxy.run(signals.wakeFd());
+        signals.restore();
     }
     catch(const std::exception& e)
     {
-        restoreSignalHandlers();
-        g_proxyPtr = nullptr;
         std::cerr << "Fatal error: " << e.what() << "\n";
         return 1;
     }

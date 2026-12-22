@@ -3,10 +3,12 @@
 
 #include "backend_node.h"
 #include "health_monitor.h"
+#include "proxy_stats.h"
 #include "proxy_thread_pool.h"
 #include "socket_fd.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -22,6 +24,7 @@ public:
     static constexpr size_t DEFAULT_WORKER_THREADS = 8;
     static constexpr size_t DEFAULT_MAX_QUEUE_SIZE = 256;
     static constexpr size_t DEFAULT_MAX_RETRIES = 2;
+    static constexpr int DEFAULT_SHUTDOWN_TIMEOUT_SEC = 10;
 
     static constexpr size_t MAX_HEADER_SIZE = 64 * 1024;                    // 64 KiB
     static constexpr size_t MAX_BODY_SIZE = 10 * 1024 * 1024;               // 10 MiB
@@ -38,23 +41,16 @@ private:
     size_t workerThreadCount;
     size_t maxQueueSize;
     size_t maxRetries;
+    std::chrono::milliseconds shutdownGracePeriod;
 
-    // Declare backend pool, round-robin state, and metrics BEFORE threadPool
-    // and healthMonitor so both background components are stopped and joined
-    // before these members are destroyed.
+    // Declare backend pool, round-robin state, and centralized ProxyStats
+    // BEFORE threadPool and healthMonitor so both background components are
+    // stopped and joined before these members are destroyed.
     std::vector<std::shared_ptr<BackendNode>> backends;
     mutable std::mutex selectionMutex;
     mutable size_t nextBackendIndex;
 
-    // Proxy-wide thread-safe failover metrics.
-    mutable std::atomic<uint64_t> totalRetries;
-    mutable std::atomic<uint64_t> failoverAttempts;
-    mutable std::atomic<uint64_t> successfulFailovers;
-    mutable std::atomic<uint64_t> failedFailovers;
-
-    // Proxy-wide thread-safe connection/concurrency metrics.
-    mutable std::atomic<uint64_t> acceptedConnections;
-    mutable std::atomic<uint64_t> overloadedConnections;
+    mutable ProxyStats stats;
 
     ProxyThreadPool threadPool;
     HealthMonitor healthMonitor;
@@ -123,7 +119,8 @@ public:
         size_t workerThreads,
         size_t maxQueueSize,
         HealthMonitor::Options healthOptions,
-        size_t maxRetries = DEFAULT_MAX_RETRIES
+        size_t maxRetries = DEFAULT_MAX_RETRIES,
+        std::chrono::milliseconds shutdownGracePeriod = std::chrono::seconds(DEFAULT_SHUTDOWN_TIMEOUT_SEC)
     );
 
     // Convenience single-backend constructor (preserves Phase 1 compatibility).
@@ -157,9 +154,10 @@ public:
 
     bool start();
 
-    void run();
+    // Runs the accept loop until stop() or the optional self-pipe wakeFd fires.
+    void run(int wakeFd = -1);
 
-    // Safe to call from a POSIX signal handler or another thread.
+    // Safe to call from normal control flow or another thread.
     void stop();
 
     void handleClient(
@@ -167,6 +165,8 @@ public:
         const std::string& clientLabel
     ) const;
 
+    std::string generateStatsHtml() const;
+    std::string generateStatsJson() const;
     std::string generateBackendsJson() const;
     std::string generateProxyStatsJson() const;
     std::string generateBackendStatsSummary() const;
@@ -177,6 +177,7 @@ public:
     size_t getWorkerThreadCount() const;
     size_t getMaxQueueSize() const;
     size_t getMaxRetries() const;
+    std::chrono::milliseconds getShutdownGracePeriod() const;
 };
 
 #endif

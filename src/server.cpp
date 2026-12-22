@@ -3,10 +3,12 @@
 #include "config.h"
 #include "http_request.h"
 #include "mime_types.h"
+#include "signal_utils.h"
 
 #include <cerrno>
 #include <cstring>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdexcept>
 #include <string>
 #include <sys/socket.h>
@@ -244,7 +246,7 @@ void BasicServer::stop()
     }
 }
 
-void BasicServer::run()
+void BasicServer::run(int wakeFd)
 {
     Logger::logConsole(
         "Waiting for clients on port " + std::to_string(port) + "..."
@@ -252,10 +254,68 @@ void BasicServer::run()
 
     while(running.load(std::memory_order_acquire))
     {
+        if(SignalController::isShutdownRequested())
+        {
+            Logger::logConsole(
+                "Server on port " + std::to_string(port)
+                + " received shutdown signal ("
+                + SignalController::signalName(SignalController::lastSignal())
+                + ")."
+            );
+            running.store(false, std::memory_order_release);
+            break;
+        }
+
         int listenFd = server_socket.load(std::memory_order_acquire);
         if(listenFd < 0)
         {
             break;
+        }
+
+        pollfd pfds[2]{};
+        nfds_t nfds = 1;
+        pfds[0].fd = listenFd;
+        pfds[0].events = POLLIN;
+        if(wakeFd >= 0)
+        {
+            pfds[1].fd = wakeFd;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
+
+        int pollRc = ::poll(pfds, nfds, -1);
+        if(pollRc < 0)
+        {
+            if(errno == EINTR)
+            {
+                continue;
+            }
+            Logger::logError(
+                std::string("Poll failed: ") + std::strerror(errno)
+            );
+            continue;
+        }
+
+        if((nfds == 2 && (pfds[1].revents & POLLIN))
+           || SignalController::isShutdownRequested())
+        {
+            Logger::logConsole(
+                "Server on port " + std::to_string(port)
+                + " received shutdown signal ("
+                + SignalController::signalName(SignalController::lastSignal())
+                + ")."
+            );
+            running.store(false, std::memory_order_release);
+            break;
+        }
+
+        if(!(pfds[0].revents & POLLIN))
+        {
+            if(pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+            {
+                break;
+            }
+            continue;
         }
 
         sockaddr_in client_addr{};
@@ -269,12 +329,13 @@ void BasicServer::run()
 
         if(rawClientFd < 0)
         {
-            if(!running.load(std::memory_order_acquire))
+            if(!running.load(std::memory_order_acquire)
+               || SignalController::isShutdownRequested())
             {
                 break;
             }
 
-            if(errno == EINTR)
+            if(errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
             {
                 continue;
             }

@@ -2,6 +2,7 @@
 #define PROXY_THREAD_POOL_H
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +35,7 @@ public:
     {
         size_t workerCount;
         size_t activeWorkers;
+        size_t idleWorkers;
         size_t pendingTasks;
         size_t maxQueueSize;
         size_t peakQueueSize;
@@ -49,11 +51,13 @@ private:
 
     mutable std::mutex queueMutex;
     std::condition_variable condition;
+    std::condition_variable finishedCv;
 
     const size_t maxQueueSize;
     ShutdownPolicy shutdownPolicy;
     bool stop;
     bool shutdownRequested;
+    size_t finishedWorkers;
 
     size_t peakQueueSize;
     std::atomic<size_t> activeWorkers;
@@ -87,6 +91,13 @@ public:
     // with notify_all(), applies shutdownPolicy to queued tasks, and joins
     // every worker thread before returning.
     void shutdown();
+
+    // Stops accepting new tasks and waits up to gracePeriod for queued and
+    // in-flight tasks to finish. If gracePeriod expires, any unstarted queued
+    // tasks are cancelled (closing their captured RAII sockets), and all
+    // running workers are still joined safely before returning.
+    // Returns true if draining completed within gracePeriod.
+    bool shutdownWithTimeout(std::chrono::milliseconds gracePeriod);
 
     Stats getStats() const;
     size_t getWorkerCount() const;

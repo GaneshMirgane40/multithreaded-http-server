@@ -59,9 +59,10 @@ public:
 
     bool start();
 
-    void run();
+    // Runs the accept loop until stop() or the optional self-pipe wakeFd fires.
+    void run(int wakeFd = -1);
 
-    // Safe to call from a POSIX signal handler or another thread.
+    // Safe to call from normal control flow or another thread.
     void stop();
 
     void handleClient(

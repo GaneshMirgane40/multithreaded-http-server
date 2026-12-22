@@ -31,6 +31,7 @@ add_executable(
     src/reverse_proxy.cpp
     src/health_monitor.cpp
     src/proxy_thread_pool.cpp
+    src/proxy_stats.cpp
     src/http_request.cpp
     src/logger.cpp
     src/config.cpp
