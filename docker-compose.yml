@@ -1,0 +1,127 @@
+services:
+  backend-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: lb-backend-1
+    environment:
+      PORT: ${BACKEND1_PORT:-9001}
+      THREADS: ${BACKEND_THREADS:-4}
+      CONFIG_PATH: /app/config/server.config
+      LOG_FILE: /app/logs/server.log
+    volumes:
+      - ./config/server.config:/app/config/server.config:ro
+      - backend-1-logs:/app/logs
+    expose:
+      - "9001"
+    networks:
+      - lb_cluster_net
+    restart: "no"
+    stop_signal: SIGTERM
+    stop_grace_period: 10s
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:$${PORT}/healthz || exit 1"]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+      start_period: 2s
+
+  backend-2:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: lb-backend-2
+    environment:
+      PORT: ${BACKEND2_PORT:-9002}
+      THREADS: ${BACKEND_THREADS:-4}
+      CONFIG_PATH: /app/config/server.config
+      LOG_FILE: /app/logs/server.log
+    volumes:
+      - ./config/server.config:/app/config/server.config:ro
+      - backend-2-logs:/app/logs
+    expose:
+      - "9002"
+    networks:
+      - lb_cluster_net
+    restart: "no"
+    stop_signal: SIGTERM
+    stop_grace_period: 10s
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:$${PORT}/healthz || exit 1"]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+      start_period: 2s
+
+  backend-3:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: lb-backend-3
+    environment:
+      PORT: ${BACKEND3_PORT:-9003}
+      THREADS: ${BACKEND_THREADS:-4}
+      CONFIG_PATH: /app/config/server.config
+      LOG_FILE: /app/logs/server.log
+    volumes:
+      - ./config/server.config:/app/config/server.config:ro
+      - backend-3-logs:/app/logs
+    expose:
+      - "9003"
+    networks:
+      - lb_cluster_net
+    restart: "no"
+    stop_signal: SIGTERM
+    stop_grace_period: 10s
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:$${PORT}/healthz || exit 1"]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+      start_period: 2s
+
+  load-balancer:
+    build:
+      context: .
+      dockerfile: Dockerfile.load_balancer
+    container_name: lb-proxy
+    environment:
+      LB_PORT: 8080
+      LB_WORKERS: ${LB_WORKERS:-8}
+      LB_MAX_QUEUE: ${LB_MAX_QUEUE:-256}
+      LB_MAX_RETRIES: ${LB_MAX_RETRIES:-2}
+      LB_SHUTDOWN_GRACE_SEC: ${LB_SHUTDOWN_GRACE_SEC:-10}
+      LB_HEALTH_INTERVAL_MS: ${LB_HEALTH_INTERVAL_MS:-500}
+      LB_HEALTH_TIMEOUT_MS: ${LB_HEALTH_TIMEOUT_MS:-300}
+      LB_FAILURE_THRESHOLD: ${LB_FAILURE_THRESHOLD:-2}
+      LB_RECOVERY_THRESHOLD: ${LB_RECOVERY_THRESHOLD:-2}
+      LB_BACKENDS: backend-1:${BACKEND1_PORT:-9001},backend-2:${BACKEND2_PORT:-9002},backend-3:${BACKEND3_PORT:-9003}
+    ports:
+      - "${LB_HOST_PORT:-8080}:8080"
+    depends_on:
+      backend-1:
+        condition: service_healthy
+      backend-2:
+        condition: service_healthy
+      backend-3:
+        condition: service_healthy
+    networks:
+      - lb_cluster_net
+    restart: "no"
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:$${LB_PORT}/proxy-stats || exit 1"]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+      start_period: 3s
+
+networks:
+  lb_cluster_net:
+    driver: bridge
+
+volumes:
+  backend-1-logs:
+  backend-2-logs:
+  backend-3-logs:

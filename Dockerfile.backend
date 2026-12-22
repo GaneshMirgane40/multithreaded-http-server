@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1
+
+# ---- Stage 1: Build ----
+FROM ubuntu:22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        cmake \
+        g++ \
+        make \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+COPY CMakeLists.txt ./
+COPY include/ ./include/
+COPY src/ ./src/
+
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build build --target http_server -j"$(nproc)"
+
+# ---- Stage 2: Minimal Runtime ----
+FROM ubuntu:22.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libstdc++6 \
+        curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --home-dir /app --shell /usr/sbin/nologin appuser
+
+WORKDIR /app
+
+COPY --from=builder /src/build/http_server /app/http_server
+COPY public/ /app/public/
+COPY config/server.config /app/config/server.config
+
+RUN mkdir -p /app/logs \
+    && chown -R appuser:appuser /app
+
+USER appuser
+
+ENV PORT=9001 \
+    THREADS=4 \
+    CONFIG_PATH=/app/config/server.config \
+    LOG_FILE=/app/logs/server.log
+
+EXPOSE 9001
+
+HEALTHCHECK --interval=5s --timeout=2s --start-period=2s --retries=3 \
+    CMD curl -sf "http://127.0.0.1:${PORT}/healthz" || exit 1
+
+ENTRYPOINT ["/app/http_server"]

@@ -1,0 +1,58 @@
+# syntax=docker/dockerfile:1
+
+# ---- Stage 1: Build ----
+FROM ubuntu:22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        cmake \
+        g++ \
+        make \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+COPY CMakeLists.txt ./
+COPY include/ ./include/
+COPY src/ ./src/
+
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build build --target load_balancer -j"$(nproc)"
+
+# ---- Stage 2: Minimal Runtime ----
+FROM ubuntu:22.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libstdc++6 \
+        curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --home-dir /app --shell /usr/sbin/nologin appuser
+
+WORKDIR /app
+
+COPY --from=builder /src/build/load_balancer /app/load_balancer
+
+RUN chown -R appuser:appuser /app
+
+USER appuser
+
+ENV LB_PORT=8080 \
+    LB_WORKERS=8 \
+    LB_MAX_QUEUE=256 \
+    LB_MAX_RETRIES=2 \
+    LB_SHUTDOWN_GRACE_SEC=10 \
+    LB_HEALTH_INTERVAL_MS=500 \
+    LB_HEALTH_TIMEOUT_MS=300 \
+    LB_FAILURE_THRESHOLD=2 \
+    LB_RECOVERY_THRESHOLD=2 \
+    LB_BACKENDS=backend-1:9001,backend-2:9002,backend-3:9003
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=5s --timeout=2s --start-period=3s --retries=3 \
+    CMD curl -sf "http://127.0.0.1:${LB_PORT}/proxy-stats" || exit 1
+
+ENTRYPOINT ["/app/load_balancer"]

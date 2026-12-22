@@ -5,11 +5,16 @@
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
 #include <utility>
 
 enum class HealthStatus
@@ -249,7 +254,101 @@ struct BackendNode
         return ::inet_pton(AF_INET, address.c_str(), &addr) == 1;
     }
 
-    // Parses a strict "ipv4:port" endpoint string (e.g., "127.0.0.1:9001").
+    // Accepts either a numeric IPv4 address or a valid hostname / Docker service name
+    // (RFC-1123 labels plus underscores for container names).
+    static bool isValidHost(const std::string& host)
+    {
+        if(host.empty() || host.size() > 253)
+        {
+            return false;
+        }
+
+        if(isValidIPv4(host))
+        {
+            return true;
+        }
+
+        size_t pos = 0;
+        while(pos < host.size())
+        {
+            size_t dot = host.find('.', pos);
+            std::string label = (dot == std::string::npos)
+                ? host.substr(pos)
+                : host.substr(pos, dot - pos);
+
+            if(label.empty() || label.size() > 63)
+            {
+                return false;
+            }
+            if(label.front() == '-' || label.back() == '-')
+            {
+                return false;
+            }
+            for(char ch : label)
+            {
+                unsigned char uch = static_cast<unsigned char>(ch);
+                if(!std::isalnum(uch) && ch != '-' && ch != '_')
+                {
+                    return false;
+                }
+            }
+
+            if(dot == std::string::npos)
+            {
+                break;
+            }
+            pos = dot + 1;
+            if(pos == host.size())
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // Resolves a numeric IPv4 address (fast path) or hostname / Docker service name
+    // to an IPv4 sockaddr_in. Called at connect time so container restarts with new
+    // bridge-network IPs are picked up automatically.
+    static bool resolveIPv4(
+        const std::string& host,
+        int port,
+        sockaddr_in& outAddr,
+        std::string& outError
+    )
+    {
+        outAddr = sockaddr_in{};
+        outAddr.sin_family = AF_INET;
+        outAddr.sin_port = htons(static_cast<uint16_t>(port));
+
+        if(::inet_pton(AF_INET, host.c_str(), &outAddr.sin_addr) == 1)
+        {
+            return true;
+        }
+
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+
+        addrinfo* result = nullptr;
+        int rc = ::getaddrinfo(host.c_str(), nullptr, &hints, &result);
+        if(rc != 0 || result == nullptr)
+        {
+            outError = std::string("DNS resolution failed for '") + host + "': " + ::gai_strerror(rc);
+            if(result != nullptr)
+            {
+                ::freeaddrinfo(result);
+            }
+            return false;
+        }
+
+        auto* resolved = reinterpret_cast<sockaddr_in*>(result->ai_addr);
+        outAddr.sin_addr = resolved->sin_addr;
+        ::freeaddrinfo(result);
+        return true;
+    }
+
+    // Parses a strict "host:port" endpoint string (IPv4 or Docker service name).
     static bool parseEndpoint(
         const std::string& spec,
         std::string& outHost,
@@ -271,7 +370,7 @@ struct BackendNode
         std::string host = spec.substr(0, colonPos);
         std::string portStr = spec.substr(colonPos + 1);
 
-        if(host.empty() || !isValidIPv4(host))
+        if(host.empty() || !isValidHost(host))
         {
             return false;
         }

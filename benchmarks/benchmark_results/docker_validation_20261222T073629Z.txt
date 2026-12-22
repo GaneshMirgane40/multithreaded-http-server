@@ -1,0 +1,285 @@
+=== Docker Validation (20261222T073629Z) ===
+docker: Docker version 29.1.3, build 29.1.3-0ubuntu3~22.04.2
+compose: Docker Compose version 2.40.3+ds1-0ubuntu1~22.04.1
+
+=== 1. Image sizes ===
+REPOSITORY                  TAG        SIZE
+cppproject1-load-balancer   latest     125MB
+cppproject1-backend-2       latest     124MB
+cppproject1-backend-3       latest     124MB
+cppproject1-backend-1       latest     124MB
+
+=== 2. Start cluster via docker compose up -d --wait ===
+ Network cppproject1_lb_cluster_net  Creating
+ Network cppproject1_lb_cluster_net  Created
+ Volume cppproject1_backend-2-logs  Creating
+ Volume cppproject1_backend-2-logs  Created
+ Volume cppproject1_backend-3-logs  Creating
+ Volume cppproject1_backend-3-logs  Created
+ Volume cppproject1_backend-1-logs  Creating
+ Volume cppproject1_backend-1-logs  Created
+ Container lb-backend-2  Creating
+ Container lb-backend-1  Creating
+ Container lb-backend-3  Creating
+ Container lb-backend-3  Created
+ Container lb-backend-1  Created
+ Container lb-backend-2  Created
+ Container lb-proxy  Creating
+ Container lb-proxy  Created
+ Container lb-backend-3  Starting
+ Container lb-backend-1  Starting
+ Container lb-backend-2  Starting
+ Container lb-backend-1  Started
+ Container lb-backend-3  Started
+ Container lb-backend-2  Started
+ Container lb-backend-1  Waiting
+ Container lb-backend-2  Waiting
+ Container lb-backend-3  Waiting
+ Container lb-backend-1  Healthy
+ Container lb-backend-2  Healthy
+ Container lb-backend-3  Healthy
+ Container lb-proxy  Starting
+ Container lb-proxy  Started
+ Container lb-backend-2  Waiting
+ Container lb-backend-3  Waiting
+ Container lb-proxy  Waiting
+ Container lb-backend-1  Waiting
+ Container lb-backend-1  Healthy
+ Container lb-backend-3  Healthy
+ Container lb-backend-2  Healthy
+ Container lb-proxy  Healthy
+NAME           IMAGE                       COMMAND                SERVICE         CREATED          STATUS                    PORTS
+lb-backend-1   cppproject1-backend-1       "/app/http_server"     backend-1       12 seconds ago   Up 11 seconds (healthy)   9001/tcp
+lb-backend-2   cppproject1-backend-2       "/app/http_server"     backend-2       12 seconds ago   Up 11 seconds (healthy)   9001-9002/tcp
+lb-backend-3   cppproject1-backend-3       "/app/http_server"     backend-3       12 seconds ago   Up 11 seconds (healthy)   9001/tcp, 9003/tcp
+lb-proxy       cppproject1-load-balancer   "/app/load_balancer"   load-balancer   12 seconds ago   Up 5 seconds (healthy)    0.0.0.0:8080->8080/tcp, [::]:8080->8080/tcp
+
+=== 3. Verify requests through load balancer ===
+/ -> status=200 type=text/html size=208
+/about -> status=200 type=text/html size=109
+/contact -> status=200 type=text/html size=113
+/healthz -> status=200 type=application/json size=27
+/stats -> status=200 type=text/html; charset=utf-8 size=4300
+/api/stats -> status=200 type=application/json size=1748
+/backends -> status=200 type=application/json size=1181
+/proxy-stats -> status=200 type=application/json size=453
+/missing -> status=404 type=text/html size=177
+
+=== 4. Verify round-robin distribution across all 3 backend service names ===
+{"node":"backend-9003","port":9003,"threads":4}
+{"node":"backend-9001","port":9001,"threads":4}
+{"node":"backend-9002","port":9002,"threads":4}
+{"node":"backend-9003","port":9003,"threads":4}
+{"node":"backend-9001","port":9001,"threads":4}
+{"node":"backend-9002","port":9002,"threads":4}
+{"node":"backend-9003","port":9003,"threads":4}
+{"node":"backend-9001","port":9001,"threads":4}
+{"node":"backend-9002","port":9002,"threads":4}
+{"node":"backend-9003","port":9003,"threads":4}
+{"node":"backend-9001","port":9001,"threads":4}
+{"node":"backend-9002","port":9002,"threads":4}
+--- /backends ---
+{
+  "failover": {
+    "maxRetries": 2,
+    "failoverAttempts": 0,
+    "successfulFailovers": 0,
+    "failedFailovers": 0,
+    "totalRetries": 0,
+    "retryExhausted": 0
+  },
+  "backends": [
+    {
+      "id": "backend-9001",
+      "host": "backend-1",
+      "port": 9001,
+      "status": "HEALTHY",
+      "consecutiveFailures": 0,
+      "consecutiveSuccesses": 12,
+      "lastCheckSucceeded": true,
+      "totalRequests": 6,
+      "successfulResponses": 6,
+      "failedRequests": 0,
+      "failedConnections": 0
+    },
+    {
+      "id": "backend-9002",
+      "host": "backend-2",
+      "port": 9002,
+      "status": "HEALTHY",
+      "consecutiveFailures": 0,
+      "consecutiveSuccesses": 12,
+      "lastCheckSucceeded": true,
+      "totalRequests": 6,
+      "successfulResponses": 6,
+      "failedRequests": 0,
+      "failedConnections": 0
+    },
+    {
+      "id": "backend-9003",
+      "host": "backend-3",
+      "port": 9003,
+      "status": "HEALTHY",
+      "consecutiveFailures": 0,
+      "consecutiveSuccesses": 12,
+      "lastCheckSucceeded": true,
+      "totalRequests": 5,
+      "successfulResponses": 5,
+      "failedRequests": 0,
+      "failedConnections": 0
+    }
+  ]
+}
+
+=== 5. Stop backend-2 and verify exclusion ===
+ Container lb-backend-2  Stopping
+ Container lb-backend-2  Stopped
+--- /backends after backend-2 stop ---
+      "id": "backend-9001",
+      "host": "backend-1",
+      "status": "HEALTHY",
+      "id": "backend-9002",
+      "host": "backend-2",
+      "status": "UNHEALTHY",
+      "id": "backend-9003",
+      "host": "backend-3",
+      "status": "HEALTHY",
+--- 6 requests (expect only 9001 and 9003) ---
+{"node":"backend-9003","port":9003,"threads":4}
+{"node":"backend-9001","port":9001,"threads":4}
+{"node":"backend-9003","port":9003,"threads":4}
+{"node":"backend-9001","port":9001,"threads":4}
+{"node":"backend-9003","port":9003,"threads":4}
+{"node":"backend-9001","port":9001,"threads":4}
+
+=== 6. Restart backend-2 and verify recovery ===
+ Container lb-backend-2  Starting
+ Container lb-backend-2  Started
+--- /backends after backend-2 restart ---
+      "id": "backend-9001",
+      "host": "backend-1",
+      "status": "HEALTHY",
+      "consecutiveSuccesses": 22,
+      "id": "backend-9002",
+      "host": "backend-2",
+      "status": "HEALTHY",
+      "consecutiveSuccesses": 5,
+      "id": "backend-9003",
+      "host": "backend-3",
+      "status": "HEALTHY",
+      "consecutiveSuccesses": 22,
+--- 6 requests (expect 9001, 9002, 9003) ---
+{"node":"backend-9002","port":9002,"threads":4}
+{"node":"backend-9003","port":9003,"threads":4}
+{"node":"backend-9001","port":9001,"threads":4}
+{"node":"backend-9002","port":9002,"threads":4}
+{"node":"backend-9003","port":9003,"threads":4}
+{"node":"backend-9001","port":9001,"threads":4}
+
+=== 7. Stop ALL backend nodes and verify 503 Service Unavailable ===
+ Container lb-backend-2  Stopping
+ Container lb-backend-3  Stopping
+ Container lb-backend-1  Stopping
+ Container lb-backend-1  Stopped
+ Container lb-backend-2  Stopped
+ Container lb-backend-3  Stopped
+HTTP/1.1 503 Service Unavailable
+Content-Type: text/plain
+Content-Length: 60
+Connection: close
+
+503 Service Unavailable: no healthy backend nodes available
+
+
+=== 8. Restart all backends and verify normal operation ===
+ Container lb-backend-3  Starting
+ Container lb-backend-2  Starting
+ Container lb-backend-1  Starting
+ Container lb-backend-1  Started
+ Container lb-backend-2  Started
+ Container lb-backend-3  Started
+      "id": "backend-9001",
+      "host": "backend-1",
+      "status": "HEALTHY",
+      "id": "backend-9002",
+      "host": "backend-2",
+      "status": "HEALTHY",
+      "id": "backend-9003",
+      "host": "backend-3",
+      "status": "HEALTHY",
+{"node":"backend-9002","port":9002,"threads":4} [http=200]
+
+=== 9. Inspect container logs for errors / crashes ===
+lb-proxy  | Reverse proxy started on port 8080 (workers=8, maxQueueSize=256, maxRetries=2, shutdownGraceMs=10000)
+lb-proxy  | Registered backends: [#1=backend-1:9001, #2=backend-2:9002, #3=backend-3:9003]
+lb-proxy  | HealthMonitor started (interval=500ms, failureThreshold=2, recoveryThreshold=2, backends=3)
+lb-proxy  | HealthMonitor: initial check cycle complete (3/3 passed /healthz)
+lb-proxy  | HealthMonitor: backend #2 (backend-2:9002) health check failed (1/2, reason=connect() failed: Connection refused)
+lb-proxy  | HealthMonitor: backend #2 (backend-2:9002) marked UNHEALTHY (consecutiveFailures=2, reason=DNS resolution failed for 'backend-2': Temporary failure in name resolution)
+lb-proxy  | HealthMonitor: backend #2 (backend-2:9002) RECOVERED -> HEALTHY (consecutiveSuccesses=2)
+lb-proxy  | HealthMonitor: backend #1 (backend-1:9001) health check failed (1/2, reason=DNS resolution failed for 'backend-1': Temporary failure in name resolution)
+lb-proxy  | HealthMonitor: backend #2 (backend-2:9002) health check failed (1/2, reason=DNS resolution failed for 'backend-2': Temporary failure in name resolution)
+lb-proxy  | HealthMonitor: backend #3 (backend-3:9003) health check failed (1/2, reason=DNS resolution failed for 'backend-3': Temporary failure in name resolution)
+lb-proxy  | HealthMonitor: backend #1 (backend-1:9001) marked UNHEALTHY (consecutiveFailures=2, reason=DNS resolution failed for 'backend-1': Temporary failure in name resolution)
+lb-proxy  | HealthMonitor: backend #2 (backend-2:9002) marked UNHEALTHY (consecutiveFailures=2, reason=DNS resolution failed for 'backend-2': Temporary failure in name resolution)
+lb-proxy  | HealthMonitor: backend #3 (backend-3:9003) marked UNHEALTHY (consecutiveFailures=2, reason=DNS resolution failed for 'backend-3': Temporary failure in name resolution)
+lb-proxy  | No healthy backend nodes available for GET /node-info
+lb-proxy  | HealthMonitor: backend #1 (backend-1:9001) RECOVERED -> HEALTHY (consecutiveSuccesses=2)
+lb-proxy  | HealthMonitor: backend #2 (backend-2:9002) RECOVERED -> HEALTHY (consecutiveSuccesses=2)
+lb-proxy  | HealthMonitor: backend #3 (backend-3:9003) RECOVERED -> HEALTHY (consecutiveSuccesses=2)
+
+=== 10. Graceful shutdown via docker compose down ===
+ Container lb-proxy  Stopping
+ Container lb-proxy  Stopped
+--- load-balancer shutdown log ---
+lb-proxy  | Forwarded 137 bytes from backend #2 (backend-2:9002) for GET /node-info in 0 ms
+lb-proxy  | Shutdown signal (SIGTERM) received.
+lb-proxy  | Accept loop stopped.
+lb-proxy  | HealthMonitor stopped (total checks performed: 102).
+lb-proxy  | Draining worker pool (activeRequests=0, activeWorkers=0, pendingQueue=0, gracePeriodMs=10000).
+lb-proxy  | ProxyThreadPool stopped (completed=42, failed=0, rejected=0, cancelled=0).
+lb-proxy  | Worker-pool draining completed within grace period.
+lb-proxy  | Backend distribution summary:
+lb-proxy  |   Backend #1 (backend-1:9001) assigned=11, succeeded=11, failed=0, connectFailures=0
+lb-proxy  |   Backend #2 (backend-2:9002) assigned=9, succeeded=9, failed=0, connectFailures=0
+lb-proxy  |   Backend #3 (backend-3:9003) assigned=10, succeeded=10, failed=0, connectFailures=0
+lb-proxy  | Request summary: total=31, successful=30, failed=1, avgMs=0.94, maxMs=2.97
+lb-proxy  | Failover summary: failoverAttempts=0, successfulFailovers=0, failedFailovers=0, totalRetries=0, retryExhausted=0
+lb-proxy  | Concurrency summary: workers=8, queueCapacity=256, peakQueue=1, accepted=42, completed=42, rejectedOverload=0, failedTasks=0, cancelledTasks=0
+lb-proxy  | Reverse proxy on port 8080 shutdown complete.
+ Container lb-backend-3  Stopping
+ Container lb-backend-1  Stopping
+ Container lb-backend-2  Stopping
+ Container lb-backend-2  Stopped
+ Container lb-backend-1  Stopped
+ Container lb-backend-3  Stopped
+--- backend-1 shutdown log ---
+lb-backend-1  | Listening on port 9001 with 4 worker threads
+lb-backend-1  | Waiting for clients on port 9001...
+lb-backend-1  | Worker 3 started
+lb-backend-1  | Server on port 9001 received shutdown signal (SIGTERM).
+lb-backend-1  | Server on port 9001 stopped cleanly.
+--- exit codes ---
+SERVICE         STATE     STATUS
+backend-1       exited    Exited (0) Less than a second ago
+backend-2       exited    Exited (0) Less than a second ago
+backend-3       exited    Exited (0) Less than a second ago
+load-balancer   exited    Exited (0) Less than a second ago
+ Container lb-proxy  Stopping
+ Container lb-proxy  Stopped
+ Container lb-proxy  Removing
+ Container lb-proxy  Removed
+ Container lb-backend-1  Stopping
+ Container lb-backend-3  Stopping
+ Container lb-backend-2  Stopping
+ Container lb-backend-1  Stopped
+ Container lb-backend-1  Removing
+ Container lb-backend-2  Stopped
+ Container lb-backend-2  Removing
+ Container lb-backend-3  Stopped
+ Container lb-backend-3  Removing
+ Container lb-backend-2  Removed
+ Container lb-backend-3  Removed
+ Container lb-backend-1  Removed
+ Network cppproject1_lb_cluster_net  Removing
+ Network cppproject1_lb_cluster_net  Removed

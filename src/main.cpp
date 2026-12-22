@@ -2,6 +2,7 @@
 #include "server.h"
 #include "signal_utils.h"
 
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -74,9 +75,17 @@ int main(int argc, char* argv[])
     }
 
     std::string configPath = resolvePath(argv[0], "config/server.config");
+    if(const char* cfgEnv = std::getenv("CONFIG_PATH"); cfgEnv != nullptr && cfgEnv[0] != '\0')
+    {
+        configPath = cfgEnv;
+    }
     std::string publicDir = resolvePath(argv[0], "public");
     std::string logsDir = resolvePath(argv[0], "logs");
     std::string logFilePath = (std::filesystem::path(logsDir) / "server.log").string();
+    if(const char* logEnv = std::getenv("LOG_FILE"); logEnv != nullptr && logEnv[0] != '\0')
+    {
+        logFilePath = logEnv;
+    }
 
     Config config;
 
@@ -107,6 +116,32 @@ int main(int argc, char* argv[])
             << ", threads="
             << config.getThreads()
             << ").\n";
+    }
+
+    // Optional environment variable overrides (CLI args take highest precedence)
+    if(const char* portEnv = std::getenv("PORT"); portEnv != nullptr && portEnv[0] != '\0')
+    {
+        int envPort = 0;
+        if(!Config::parsePositiveInt(portEnv, envPort) || !config.setPort(envPort))
+        {
+            std::cerr
+                << "Error: invalid PORT environment variable '" << portEnv << "'. "
+                << "Expected an integer between "
+                << Config::MIN_PORT << " and " << Config::MAX_PORT << ".\n";
+            return 1;
+        }
+    }
+
+    if(const char* threadsEnv = std::getenv("THREADS"); threadsEnv != nullptr && threadsEnv[0] != '\0')
+    {
+        int envThreads = 0;
+        if(!Config::parsePositiveInt(threadsEnv, envThreads) || !config.setThreads(envThreads))
+        {
+            std::cerr
+                << "Error: invalid THREADS environment variable '" << threadsEnv << "'. "
+                << "Expected a positive integer (>= 1).\n";
+            return 1;
+        }
     }
 
     if(argc >= 2)

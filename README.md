@@ -289,6 +289,75 @@ See [benchmarks/README.md](benchmarks/README.md) for full tables, raw logs, and 
 
 ---
 
+## Docker & Docker Compose Deployment (Phase 8)
+
+### Prerequisites
+- Docker Engine `>= 20.10` and Docker Compose plugin (`docker compose`)
+
+### Container Architecture
+- **`lb-proxy` (`load-balancer`)**: Multi-stage `ubuntu:22.04` image (`125 MB`, non-root `appuser`, minimal runtime: `libstdc++6` + `curl`). Publishes port **`8080`** to the host and reaches backends over the internal `lb_cluster_net` bridge network using Docker service names (`backend-1:9001`, `backend-2:9002`, `backend-3:9003`).
+- **`lb-backend-1/2/3` (`backend-1`, `backend-2`, `backend-3`)**: Multi-stage `ubuntu:22.04` images (`124 MB`, non-root `appuser`). Internal ports `9001`, `9002`, `9003` are **not** published to the host. Each mounts `./config/server.config` read-only and stores logs in a named persistent volume (`backend-1-logs`, `backend-2-logs`, `backend-3-logs`).
+- **`restart: "no"`** on all services so crashes are not masked during testing.
+- **Health checks**: Docker `HEALTHCHECK` probes `/healthz` (backends) and `/proxy-stats` (proxy), while the proxy's own `HealthMonitor` continues performing fast (`500 ms`) application-level failure detection and recovery independently.
+- **Graceful shutdown**: Both executables run as PID 1 (exec-form `ENTRYPOINT`) so `SIGTERM`/`SIGINT` trigger `SignalController` directly (`stop_grace_period: 15s` on proxy, `10s` on backends).
+
+### Environment Variables (`load_balancer` & `http_server`)
+- **`load_balancer`**: `LB_PORT`, `LB_WORKERS`, `LB_MAX_QUEUE`, `LB_BACKENDS` (comma-separated `host:port`), `LB_MAX_RETRIES`, `LB_SHUTDOWN_GRACE_SEC`, `LB_HEALTH_INTERVAL_MS`, `LB_HEALTH_TIMEOUT_MS`, `LB_FAILURE_THRESHOLD`, `LB_RECOVERY_THRESHOLD`.
+- **`http_server`**: `PORT`, `THREADS`, `CONFIG_PATH`, `LOG_FILE` (CLI arguments take precedence over env vars and `config/server.config`).
+
+### Build and Start
+
+```bash
+# Build images from scratch
+docker compose build --no-cache
+
+# Start the entire cluster and wait for all health checks
+docker compose up -d --wait
+
+# Check container status and health
+docker compose ps
+```
+
+### Inspect Logs, Health & Dashboard
+
+```bash
+# Follow all container logs (or a single service)
+docker compose logs -f
+docker compose logs -f load-balancer
+docker compose logs -f backend-1
+
+# Check backend health registry & cluster metrics
+curl -s http://localhost:8080/backends
+curl -s http://localhost:8080/api/stats
+curl -s http://localhost:8080/proxy-stats
+
+# Round-robin verification
+for i in $(seq 1 12); do curl -s http://localhost:8080/node-info; echo; done
+
+# Open live HTML dashboard in browser
+# http://localhost:8080/stats
+```
+
+### Stop & Rebuild After Source Changes
+
+```bash
+# Stop gracefully (preserves named log volumes)
+docker compose stop
+
+# Stop and remove containers + bridge network
+docker compose down
+
+# Rebuild and restart after editing C++ source files
+docker compose up -d --build --wait
+```
+
+To use a different host port if `8080` is busy:
+```bash
+LB_HOST_PORT=8180 docker compose up -d --wait
+```
+
+---
+
 ## Known Limitations
 
 - **Apache Bench (`ab`) / `wrk`**: Not installed in the test environment; measured numbers used [benchmarks/http_bench.py](benchmarks/http_bench.py).

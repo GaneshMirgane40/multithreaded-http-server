@@ -65,12 +65,8 @@ SocketFd connectWithTimeoutMs(
     }
 
     sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-
-    if(::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1)
+    if(!BackendNode::resolveIPv4(host, port, addr, outError))
     {
-        outError = "invalid IPv4 address";
         return SocketFd{};
     }
 

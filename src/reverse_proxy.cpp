@@ -381,9 +381,9 @@ ReverseProxy::ReverseProxy(
         {
             throw std::invalid_argument("Backend node entry cannot be null");
         }
-        if(!BackendNode::isValidIPv4(node->host))
+        if(!BackendNode::isValidHost(node->host))
         {
-            throw std::invalid_argument("Invalid backend IPv4 address: " + node->host);
+            throw std::invalid_argument("Invalid backend host: " + node->host);
         }
         if(!Config::isValidPort(node->port))
         {
@@ -778,12 +778,11 @@ SocketFd ReverseProxy::connectToBackend(
     }
 
     sockaddr_in backendAddr{};
-    backendAddr.sin_family = AF_INET;
-    backendAddr.sin_port = htons(static_cast<uint16_t>(backend.port));
-
-    if(::inet_pton(AF_INET, backend.host.c_str(), &backendAddr.sin_addr) != 1)
+    std::string resolveErr;
+    if(!BackendNode::resolveIPv4(backend.host, backend.port, backendAddr, resolveErr))
     {
-        outError = EINVAL;
+        Logger::logError(resolveErr);
+        outError = EHOSTUNREACH;
         return SocketFd{};
     }
 

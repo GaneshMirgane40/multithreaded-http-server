@@ -1,0 +1,9 @@
+build/
+.git/
+.gitignore
+.vscode/
+logs/
+benchmarks/benchmark_results/
+*.o
+*.out
+*.log
